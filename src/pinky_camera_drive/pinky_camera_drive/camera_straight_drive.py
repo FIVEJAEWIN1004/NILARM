@@ -23,9 +23,10 @@ from std_srvs.srv import SetBool
 AUTO_REFERENCE_FRAMES = 15
 # Hard ceiling for the ②/⑨ curve and ⑤ in-place turn rates; tune below it.
 NEXT_STOP_MAX_ANGULAR_Z_LIMIT = 0.60
-# Hard ceiling for ①/⑪/⑫ speeds (linear_speed, final_camera/final_straight_
-# linear_speed); the other legs keep max_linear_speed.
-FINAL_CAMERA_MAX_LINEAR_SPEED = 0.20
+# Hard ceiling for ①/⑨/⑩/⑪/⑫ speeds (linear_speed, next_stop(2)_linear_speed,
+# final_camera/final_straight_linear_speed); the other legs keep max_linear_speed.
+# 0.26 m/s = 92 wheel rpm (r 0.027 m); pinky_bringup clips at 100 rpm (0.283).
+FINAL_CAMERA_MAX_LINEAR_SPEED = 0.26
 # Same name/meaning as arm_control_pkg ..._v4: leave STATION on the /harvest
 # feedback status="departure_ready" (last pumpkin released and risen to bin
 # hover) instead of the final result; the result is still received and logged.
@@ -63,6 +64,13 @@ class DriveState:
     FINAL_REACHED = 'FINAL_REACHED'
     STEP_WAIT = 'STEP_WAIT'
     FAULT = 'FAULT'
+
+
+def is_hard_stop_leg(node) -> bool:
+    """⑨ (not ⑩) with next_stop_hard_stop."""
+    return bool(getattr(node, 'next_stop_hard_stop', False)
+                and node.state == DriveState.STATION_TO_NEXT_STOP
+                and getattr(node, 'next_stop_leg', 1) == 1)
 
 
 # ① and ⑪ follow the left yellow line; a lost line faults in both.
@@ -169,11 +177,18 @@ class CameraStraightDrive(Node):
         self.declare_parameter('next_stop_target_right_m', 0.29)
         self.declare_parameter('next_stop_target_yaw_deg', -90.0)
         self.declare_parameter('next_stop_linear_speed', 0.05)
+        # ⑩'s own speed (it used ⑨'s); < 0 = same as ⑨.
+        self.declare_parameter('next_stop2_linear_speed', -1.0)
         self.declare_parameter('next_stop_start_handle_m', 0.22)
         self.declare_parameter('next_stop_end_handle_m', 0.14)
         self.declare_parameter('next_stop_max_angular_z', 0.10)
         self.declare_parameter('next_stop_max_angular_accel', 0.40)
         self.declare_parameter('next_stop_goal_slowdown_gain', 0.8)
+        # ⑨ hard stop: no goal slowdown, full speed into the stop; the stop
+        # triggers next_stop_brake_lead_m earlier (the extra stopping distance
+        # at full speed), so the final pose stays where the slowdown left it.
+        self.declare_parameter('next_stop_hard_stop', False)
+        self.declare_parameter('next_stop_brake_lead_m', 0.006)
         # ⑩: after ⑨ wait, then a second curve with ⑨'s speed/limits.
         self.declare_parameter('next_stop_wait_sec', 3.5)
         self.declare_parameter('next_stop2_target_forward_m', 0.17)
@@ -527,6 +542,10 @@ class CameraStraightDrive(Node):
             self.get_parameter('next_stop_target_yaw_deg').value))
         self.next_stop_linear_speed = float(
             self.get_parameter('next_stop_linear_speed').value)
+        self.next_stop2_linear_speed = float(
+            self.get_parameter('next_stop2_linear_speed').value)
+        if self.next_stop2_linear_speed < 0.0:
+            self.next_stop2_linear_speed = self.next_stop_linear_speed
         self.next_stop_start_handle = float(
             self.get_parameter('next_stop_start_handle_m').value)
         self.next_stop_end_handle = float(
@@ -537,6 +556,12 @@ class CameraStraightDrive(Node):
             self.get_parameter('next_stop_max_angular_accel').value)
         self.next_stop_goal_slowdown_gain = float(
             self.get_parameter('next_stop_goal_slowdown_gain').value)
+        self.next_stop_hard_stop = bool(
+            self.get_parameter('next_stop_hard_stop').value)
+        self.next_stop_brake_lead = float(
+            self.get_parameter('next_stop_brake_lead_m').value)
+        if self.next_stop_brake_lead < 0.0:
+            raise ValueError('next_stop_brake_lead_m must not be negative')
         self.next_stop_wait_sec = float(
             self.get_parameter('next_stop_wait_sec').value)
         self.next_stop2_target_forward = float(
@@ -741,9 +766,12 @@ class CameraStraightDrive(Node):
             raise ValueError(
                 'next_stop_max_angular_z must be within '
                 f'(0.0, {NEXT_STOP_MAX_ANGULAR_Z_LIMIT}] rad/s')
-        if not 0.0 < self.next_stop_linear_speed <= self.max_linear_speed:
-            raise ValueError(
-                'next_stop_linear_speed exceeds max_linear_speed')
+        # ⑨/⑩ have their own ceiling, like ①/⑪/⑫ (not max_linear_speed).
+        for name in ('next_stop_linear_speed', 'next_stop2_linear_speed'):
+            if not 0.0 < getattr(self, name) <= FINAL_CAMERA_MAX_LINEAR_SPEED:
+                raise ValueError(
+                    f'{name} must be within '
+                    f'(0.0, {FINAL_CAMERA_MAX_LINEAR_SPEED}] m/s')
         if math.hypot(
                 self.station_target_forward,
                 self.station_target_right,
@@ -1354,6 +1382,8 @@ class CameraStraightDrive(Node):
         position_tolerance = (
             self.station_waypoint_position_tolerance
             if waypoint_move else self.curve_position_tolerance)
+        if is_hard_stop_leg(self):
+            position_tolerance += self.next_stop_brake_lead
         yaw_tolerance = (
             self.station_waypoint_yaw_tolerance
             if waypoint_move else self.curve_yaw_tolerance)
@@ -1438,7 +1468,11 @@ class CameraStraightDrive(Node):
             reference_yaw - self.current_yaw)
         next_stop = self.state == DriveState.STATION_TO_NEXT_STOP
         if next_stop:
-            target_linear_speed = self.next_stop_linear_speed
+            target_linear_speed = (
+                self.next_stop_linear_speed
+                if getattr(self, 'next_stop_leg', 1) == 1
+                else getattr(self, 'next_stop2_linear_speed',
+                             self.next_stop_linear_speed))
             turn_limit = self.next_stop_max_angular_z
         elif first_curve:
             target_linear_speed = self.first_curve_linear_speed
@@ -1458,6 +1492,8 @@ class CameraStraightDrive(Node):
         )
         if flows_into_camera:
             speed_from_goal = target_linear_speed  # ⑪ continues, no stop
+        elif is_hard_stop_leg(self):
+            speed_from_goal = target_linear_speed  # ⑨ hard stop, no slowdown
         elif station_move or waypoint_move:
             speed_from_remaining_path = max(
                 self.curve_min_linear_speed,
@@ -1487,7 +1523,10 @@ class CameraStraightDrive(Node):
                 min(self.steering_command + max_angular_step, angular),
             )
         command = Twist()
-        command.linear.x = min(linear, self.max_linear_speed)
+        # ⑨/⑩ keep their own ceiling (validated <= FINAL_CAMERA_MAX_LINEAR_SPEED)
+        command.linear.x = min(
+            linear,
+            FINAL_CAMERA_MAX_LINEAR_SPEED if next_stop else self.max_linear_speed)
         command.angular.z = angular
         self.cmd_pub.publish(command)
         self.last_linear_command = command.linear.x

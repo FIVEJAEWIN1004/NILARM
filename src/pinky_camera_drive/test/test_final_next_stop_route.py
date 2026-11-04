@@ -1,6 +1,7 @@
 """Non-driving tests for the post-harvest final Bezier route."""
 
 import math
+import pathlib
 import types
 
 import numpy as np
@@ -303,14 +304,15 @@ def test_yaml_has_final_route_target_and_camera_speed():
     params = yaml.safe_load(config_path.read_text())['camera_straight_drive'][
         'ros__parameters']
     assert params['linear_speed'] == 0.20
-    assert params['next_stop_linear_speed'] == 0.10
-    assert params['next_stop_target_forward_m'] == 0.30
+    assert params['next_stop_linear_speed'] == 0.15
+    assert params['next_stop2_linear_speed'] == params['next_stop_linear_speed'] == 0.15
+    assert params['next_stop_target_forward_m'] == 0.26
     assert params['next_stop_target_right_m'] == 0.29
     assert params['next_stop_target_yaw_deg'] == -90.0
     assert params['curve_linear_speed'] == 0.04
-    assert params['final_camera_distance_m'] == 0.45
-    assert params['final_camera_linear_speed'] == 0.20
-    assert params['final_straight_distance_m'] == 0.45
+    assert params['final_camera_distance_m'] == 0.425   # 0.45 - 0.025
+    assert params['final_camera_linear_speed'] == 0.26
+    assert params['final_straight_distance_m'] == 0.425
     assert params['final_straight_linear_speed'] == params[
         'final_camera_linear_speed']
 
@@ -568,6 +570,80 @@ def test_tenth_curve_does_not_slow_for_goal_and_overshoot_hands_over():
     assert node.finished == [True]
 
 
+def leg9_node(hard_stop, published):
+    node = types.SimpleNamespace(
+        state=drive.DriveState.STATION_TO_NEXT_STOP,
+        next_stop_leg=1,
+        next_stop_hard_stop=hard_stop,
+        next_stop_brake_lead=0.006,
+        curve_started_at=Stamp(),
+        station_timeout=25.0,
+        station_max_travel=0.85,
+        curve_distance=0.0,
+        curve_target_x=0.03,
+        curve_target_y=0.0,
+        curve_target_yaw=0.0,
+        current_x=0.0,
+        current_y=0.0,
+        current_yaw=math.radians(10.0),
+        curve_position_tolerance=0.02,
+        curve_yaw_tolerance=math.radians(3.0),
+        curve_points=np.array([[0.0, 0.0], [0.015, 0.0], [0.03, 0.0]]),
+        curve_progress_index=0,
+        curve_arc_lengths=np.array([0.0, 0.015, 0.03]),
+        curve_lookahead=0.05,
+        curve_yaws=np.array([0.0, 0.0, 0.0]),
+        curve_curvatures=np.array([0.0, 0.0, 0.0]),
+        curve_min_linear_speed=0.015,
+        curve_linear_speed=0.04,
+        next_stop_linear_speed=0.10,
+        curve_kp_position=1.5,
+        curve_kp_yaw=0.8,
+        max_angular_speed=0.15,
+        next_stop_max_angular_z=0.50,
+        next_stop_max_angular_accel=1.0,
+        next_stop_goal_slowdown_gain=1.5,
+        control_rate=20.0,
+        station_overshoot_tolerance=0.01,
+        steering_command=0.0,
+        max_linear_speed=0.10,
+        cmd_pub=types.SimpleNamespace(publish=published.append),
+        command_active=False,
+        finished=[],
+    )
+    node._normalize_angle = Drive._normalize_angle
+    node._in_second_next_stop = Drive._in_second_next_stop.__get__(node)
+    node._finish_next_stop = lambda path_complete=False: node.finished.append(
+        path_complete)
+    return node
+
+
+@pytest.mark.parametrize(("hard_stop", "speed"), [
+    (True, 0.10),        # ⑨ hard stop: full speed 3 cm before the target
+    # old: min(error * 1.5 = 0.045, remaining path * 0.8 = 0.024) m/s
+    (False, 0.03 * 0.8),
+])
+def test_leg9_speed_near_the_stop(hard_stop, speed):
+    published = []
+    node = leg9_node(hard_stop, published)
+    Drive._control_curve(node, Stamp())
+    assert published[-1].linear.x == pytest.approx(speed)
+    assert node.finished == []
+
+
+@pytest.mark.parametrize(("hard_stop", "x", "stops"), [
+    (True, 0.03 - 0.025, True),    # 2.5 cm left: within 2 cm + 6 mm brake lead
+    (False, 0.03 - 0.025, False),  # old: not yet (2 cm tolerance)
+    (False, 0.03 - 0.019, True),
+])
+def test_leg9_hard_stop_triggers_by_the_brake_lead_earlier(hard_stop, x, stops):
+    published = []
+    node = leg9_node(hard_stop, published)
+    node.current_x, node.current_yaw = x, 0.0
+    Drive._control_curve(node, Stamp())
+    assert (node.finished == [False]) is stops
+
+
 def make_step_node(step_mode):
     import threading
     node = types.SimpleNamespace(
@@ -739,3 +815,73 @@ def test_final_camera_detect_timeout_is_two_seconds():
         'ros__parameters']
     assert params['final_camera_detect_timeout_sec'] == 2.0
     assert params['camera_line_loss_hold_sec'] == 1.0
+
+
+def hard_stop_node(**overrides):
+    node = types.SimpleNamespace(
+        next_stop_hard_stop=True, next_stop_leg=1,
+        state=drive.DriveState.STATION_TO_NEXT_STOP)
+    vars(node).update(overrides)
+    return node
+
+
+@pytest.mark.parametrize(("overrides", "expected"), [
+    ({}, True),                                   # ⑨ with the flag
+    ({'next_stop_leg': 2}, False),                # ⑩ flows into ⑪: untouched
+    ({'next_stop_hard_stop': False}, False),      # flag off: old slowdown
+    ({'state': drive.DriveState.CURVE_TO_FIRST_POINT}, False),  # other legs
+])
+def test_hard_stop_applies_to_leg9_only(overrides, expected):
+    assert drive.is_hard_stop_leg(hard_stop_node(**overrides)) is expected
+
+
+def test_yaml_hard_stops_leg9_with_a_brake_lead():
+    path = (pathlib.Path(drive.__file__).resolve().parents[1]
+            / 'config' / 'camera_straight_drive.yaml')
+    if not path.exists():  # installed layout
+        path = pathlib.Path(__file__).resolve().parents[1] / 'config' / path.name
+    params = yaml.safe_load(path.read_text())['camera_straight_drive']['ros__parameters']
+    assert params['next_stop_hard_stop'] is True
+    # extra stopping distance at 0.15 m/s vs the old slowdown's ~0.03 m/s:
+    # 0.15 * 0.05 + 0.15^2 / (2 * 2.0) - 0.0017 = 0.0114 m
+    v = params['next_stop_linear_speed']
+    assert params['next_stop_brake_lead_m'] == pytest.approx(
+        v * 0.05 + v * v / 4.0 - 0.0017, abs=0.001)
+
+
+@pytest.mark.parametrize(("leg", "speed"), [(1, 0.15), (2, 0.10)])
+def test_leg9_runs_its_own_speed_above_max_linear_and_leg10_keeps_its(leg, speed):
+    published = []
+    node = leg9_node(True, published)
+    node.next_stop_leg = leg
+    node.next_stop_linear_speed = 0.15       # ⑨, above max_linear_speed 0.10
+    node.next_stop2_linear_speed = 0.10      # ⑩
+    node._in_second_next_stop = Drive._in_second_next_stop.__get__(node)
+    Drive._control_curve(node, Stamp())
+    assert published[-1].linear.x == pytest.approx(speed)
+    assert node.max_linear_speed == 0.10
+
+
+def test_yaml_leg9_bezier_has_no_backward_or_target_overshoot():
+    path = pathlib.Path(__file__).resolve().parents[1] / 'config' / 'camera_straight_drive.yaml'
+    params = yaml.safe_load(path.read_text())['camera_straight_drive']['ros__parameters']
+    node = make_route_node()
+    node.current_x = node.current_y = node.current_yaw = 0.0
+    node.next_stop_target_forward = params['next_stop_target_forward_m']
+    node.next_stop_target_right = params['next_stop_target_right_m']
+    node.next_stop_start_handle = params['next_stop_start_handle_m']
+    node.next_stop_end_handle = params['next_stop_end_handle_m']
+    node._start_next_stop_from_station('now')
+    forward, right = node.next_stop_target_forward, node.next_stop_target_right
+    assert (forward, right) == (0.26, 0.29)
+    assert np.all(np.diff(node.curve_points[:, 0]) >= -1e-12)   # never backs up
+    assert np.all(np.diff(node.curve_points[:, 1]) <= 1e-12)    # never swings left
+    assert node.curve_points[:, 0].max() <= forward + 1e-9      # no forward overshoot
+    assert node.curve_points[:, 1].min() >= -right - 1e-9
+
+
+def test_final_legs_speed_fits_the_wheel_rpm_clip():
+    # pinky_bringup clips each wheel at 100 rpm; r = 0.027 m
+    assert drive.FINAL_CAMERA_MAX_LINEAR_SPEED == pytest.approx(0.26)
+    rpm = drive.FINAL_CAMERA_MAX_LINEAR_SPEED / (2 * math.pi * 0.027) * 60.0
+    assert rpm < 100.0
