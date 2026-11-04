@@ -116,3 +116,13 @@ def test_write_error_stops_streaming_immediately():
 def test_waypoint_count_must_match_caps():
     with pytest.raises(ValueError):
         trajectory.move_joints_continuous(StreamArm([0]), [(deg(1), 1.0)], [5.0])
+
+
+def test_speedup_steps_go_down_to_one():
+    from arm_control_pkg.pumpkin_harvest import joint_trajectory as jt
+
+    steps = jt.speedup_steps(2.25)
+    assert steps[0] == 2.25 and steps[-1] == 1.0
+    assert 1.5 in [round(x, 6) for x in steps]
+    assert steps == sorted(steps, reverse=True)
+    assert jt.speedup_steps(1.0) == [1.0]

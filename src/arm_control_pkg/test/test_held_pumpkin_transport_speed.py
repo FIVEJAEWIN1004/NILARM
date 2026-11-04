@@ -1,5 +1,7 @@
 """Held-pumpkin lift/transport/bin timing tests without hardware."""
 
+import math
+
 import numpy as np
 import pytest
 
@@ -259,8 +261,8 @@ def test_bin_rotation_is_independent_of_safe_approach_rotation(monkeypatch):
 
 
 def test_deposit_with_taught_bin_poses(monkeypatch):
-    assert speed.BIN_RELEASE_GRIPPER_SPEEDUP == pytest.approx(4.0)
-    assert speed.BIN_RELEASE_GRIPPER_DURATION_SEC == pytest.approx(0.75)
+    assert speed.BIN_RELEASE_GRIPPER_SPEEDUP == pytest.approx(12.0)
+    assert speed.BIN_RELEASE_GRIPPER_DURATION_SEC == pytest.approx(0.25)
     assert speed.BIN_GRIPPER_RESTORE_EXTRA_SPEEDUP == pytest.approx(2.0)
     monkeypatch.setattr(speed, "DIRECT_NEXT_TARGET_FROM_BIN_HOVER", False)
     monkeypatch.setattr(transport, "DROP_RAISE_M", 0.0)
@@ -315,11 +317,12 @@ def test_deposit_with_taught_bin_poses(monkeypatch):
     ):
         assert peak_dps(start, target, duration) <= (
             transport.SERVO_PROFILE_VELOCITY_DPS + 1e-9)
-    # Motion waypoints pause for 0.3 s; fruit release keeps its 0.7 s wait.
-    assert sleeps == pytest.approx([0.3, 0.3, 0.7, 0.3])
+    # No pause at bin hover (e76218b) or at the drop pose (release at once);
+    # fruit release keeps its 0.7 s wait, the rise its 0.3 s settle.
+    assert sleeps == pytest.approx([0.7, 0.3])
     assert arm.events == [
-        "move", ("sleep", 0.3),
-        "move", ("sleep", 0.3),
+        "move",
+        "move",
         "release_gripper", ("sleep", 0.7),
         "move", ("sleep", 0.3),
         "restore_gripper", "move",
@@ -348,7 +351,7 @@ def test_direct_next_target_returns_at_bin_hover(monkeypatch):
     assert len(arm.moves) == 3
     np.testing.assert_array_equal(arm.moves[-1][0], hover)
     assert all(not np.array_equal(target, folded) for target, _d in arm.moves)
-    assert sleeps == pytest.approx([0.3, 0.3, 0.7, 0.3])
+    assert sleeps == pytest.approx([0.7, 0.3])  # release wait, rise settle
     assert speed._direct_hover_pending
 
 
@@ -577,3 +580,28 @@ def test_deposit_skips_hover_move_when_transport_ended_there(monkeypatch):
     # First move is the descent from hover, not a move to hover.
     np.testing.assert_array_equal(arm.moves[0][0], transport._BIN_DROP_JOINTS)
     assert not transport._held_at_bin_hover
+
+
+def test_direct_lift_runs_extra_1_5x_within_the_profile_floors(monkeypatch):
+    grasp = deg_joints(-126.4, 10, 20, 30, 0)
+    plus10 = grasp + deg_joints(0, -3.4, -0.6, 4.0, 0)
+    plus30 = plus10 + deg_joints(0, -5.8, -2.1, 7.9, 0)
+    plus80 = plus30 + deg_joints(0, -8.5, -10.5, 19.0, 0)
+    stages = [plus80, plus30, plus10, grasp]
+    prealign = plus80 + deg_joints(0, -26.0, -4.4, -2.8, -14.4)
+    arm = RecordingArm(grasp)
+
+    def lift_seconds(extra):
+        monkeypatch.setattr(transport, "LIFT_EXTRA_SPEEDUP", extra)
+        plan = transport.plan_direct_lift_to_escape(arm, grasp, stages, prealign)
+        return plan["segments"][0][1]
+
+    before, after = lift_seconds(1.0), lift_seconds(1.5)
+    delta = float(np.max(np.abs(np.degrees(
+        plus30 + 0.2 * (plus80 - plus30) - grasp))))
+    floor = max(delta * 1.875 / transport.SERVO_PROFILE_VELOCITY_DPS,
+                math.sqrt(5.7735 * delta / transport.SERVO_PROFILE_ACCELERATION_DPS2))
+    # 1.5x faster, unless the servo-profile floor stops it first
+    assert after == pytest.approx(max(before / 1.5, floor), abs=0.011)
+    assert after < before
+    assert transport.LIFT_EXTRA_SPEEDUP == pytest.approx(1.5)

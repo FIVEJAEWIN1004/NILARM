@@ -22,14 +22,39 @@ DEFAULT_JOINT_SPEED_DPS = MAX_JOINT_SPEED_DPS
 DEFAULT_JOINT_ACCEL_DPS2 = MAX_JOINT_ACCEL_DPS2
 
 
-def set_speedup(speedup: float) -> None:
-    """Load phase (v4 LoadAwareOmxFollower): moves run `speedup` times faster
-    on a servo profile raised to match, so plan checks scale the same way:
-    speed x speedup, acceleration x speedup^2."""
+def set_profile_limits(speed_dps: float, accel_dps2: float) -> None:
+    """Load phase (v4 LoadAwareOmxFollower): plan checks follow the servo
+    profile it set for the 5 joints."""
     global MAX_JOINT_SPEED_DPS, MAX_JOINT_ACCEL_DPS2
-    margin = 1.0 + 1e-6  # durations computed at exactly the default limits
-    MAX_JOINT_SPEED_DPS = DEFAULT_JOINT_SPEED_DPS * speedup * margin
-    MAX_JOINT_ACCEL_DPS2 = DEFAULT_JOINT_ACCEL_DPS2 * speedup ** 2 * margin
+    MAX_JOINT_SPEED_DPS = float(speed_dps)
+    MAX_JOINT_ACCEL_DPS2 = float(accel_dps2)
+
+
+def segment_speedups(start, targets, durations, speedup):
+    """Per segment: min(speedup, duration / its rest-to-rest quintic floor
+    at the current limits), never below 1."""
+    out = []
+    previous = np.asarray(start, dtype=float)
+    for target, duration in zip(targets, durations):
+        delta = float(np.max(np.abs(np.degrees(np.asarray(target) - previous))))
+        floor = max(1.875 * delta / MAX_JOINT_SPEED_DPS,
+                    math.sqrt(5.7735 * delta / MAX_JOINT_ACCEL_DPS2))
+        out.append(speedup if floor <= 0.0
+                   else min(float(speedup), max(1.0, float(duration) / floor)))
+        previous = np.asarray(target, dtype=float)
+    return out
+
+
+def speedup_steps(speedup: float):
+    """speedup, then gentler steps down to 1: the fastest one a plan passes."""
+    steps = []
+    for k in (1.0, 0.75, 0.5, 0.25, 0.0):
+        value = float(speedup) ** k
+        if not steps or value < steps[-1] - 1e-9:
+            steps.append(value)
+    return steps
+
+
 _CHECK_SAMPLES = 400
 _VIA_SCALES = (1.0, 0.5, 0.25, 0.125, 0.0)
 
@@ -185,12 +210,30 @@ def move_joints_continuous(arm, segments, via_speed_caps_dps) -> int:
         previous = arm.check_limits(target, previous)
         targets.append(previous)
     # Load-phase speedup (v4 LoadAwareOmxFollower), like its move_joints.
+    # First each segment as fast as its own rest-to-rest floor allows (a short
+    # acceleration-bound lift must not slow a long fold after it), then, if
+    # that plan does not fit, one shared speedup stepping down.
     speedup = float(getattr(arm, "time_scale", 1.0))
-    durations, _velocities, coeffs = plan(
-        current,
-        targets,
-        [duration / speedup for _target, duration in segments],
-        [cap * speedup for cap in via_speed_caps_dps],
-        arm.hz,
-    )
+    durations = [duration for _target, duration in segments]
+    tries = [segment_speedups(current, targets, durations, speedup)]
+    tries += [[step] * len(durations) for step in speedup_steps(speedup)]
+    error = None
+    for speedups in tries:
+        try:
+            durations_out, _velocities, coeffs = plan(
+                current,
+                targets,
+                [d / k for d, k in zip(durations, speedups)],
+                # a cap count mismatch is plan()'s ValueError, not an IndexError
+                [cap * min(speedups[i], speedups[min(i + 1, len(speedups) - 1)])
+                 for i, cap in enumerate(via_speed_caps_dps[:len(speedups)])]
+                + list(via_speed_caps_dps[len(speedups):]),
+                arm.hz,
+            )
+            break
+        except ValueError as failed:
+            error = failed
+    else:
+        raise error
+    durations = durations_out
     return stream(sample_path(targets, durations, coeffs, arm.hz), arm._write, arm.hz)

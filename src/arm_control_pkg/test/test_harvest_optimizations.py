@@ -224,7 +224,9 @@ def test_release_wait_stays_fixed_when_adaptive_arm_settle_enabled(monkeypatch):
 
     speed.deposit_open_then_rise(Arm(), {"camera_joints": hover}, 0.37, False)
 
-    assert len(settled_targets) == 3
+    # only the open-gripper rise settles (none at hover / drop pose)
+    assert len(settled_targets) == 1
+    np.testing.assert_array_equal(settled_targets[0], hover)
     assert fixed_sleeps == [speed.BIN_SETTLE_SEC]
 
 

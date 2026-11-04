@@ -1,5 +1,7 @@
 """Selective competition scan-speed tests."""
 
+import math
+
 import numpy as np
 import pytest
 
@@ -20,8 +22,8 @@ def trapezoid_points(delta_deg, hz=100.0):
 
 @pytest.mark.parametrize(
     ("delta_deg", "seconds"),
-    # 87 deg/s, 450 deg/s^2 (was 58 / 200: 0.81 / 2.36 / 2.71 s)
-    [(30, 0.54), (-120, 1.58), (-140, 1.81), (3, 0.17)],
+    # 130 deg/s, 450 deg/s^2 (87: 0.54 / 1.58 / 1.81 s; 58 / 200: 0.81 / 2.36 / 2.71 s)
+    [(30, 0.52), (-120, 1.22), (-140, 1.37), (3, 0.17)],
 )
 def test_scan_view_trapezoid_time_limits_and_exact_end(delta_deg, seconds):
     points, q1 = trapezoid_points(delta_deg)
@@ -39,8 +41,8 @@ def test_scan_view_trapezoid_time_limits_and_exact_end(delta_deg, seconds):
 
 def test_scan_trapezoid_stays_inside_servo_profile():
     # joint1 profile raised for the move; the move itself stays under it
-    assert speed.SCAN_TRAPEZOID_SPEED_DPS == pytest.approx(58.0 * 1.5)
-    assert speed.SCAN_CROSSING_SPEED_DPS == pytest.approx(58.0 * 2.0)
+    assert speed.SCAN_TRAPEZOID_SPEED_DPS == pytest.approx(58.0 * 1.5 * 1.5, abs=0.5)
+    assert speed.SCAN_CROSSING_SPEED_DPS == pytest.approx(58.0 * 2.0 * 1.5)
     assert speed.SCAN_TRAPEZOID_ACCEL_DPS2 == pytest.approx(200.0 * 1.5 ** 2)
     # never past the empty phase's acceleration (below the 25 that tripped)
     assert speed.SCAN_TRAPEZOID_ACCEL_DPS2 <= (
@@ -76,9 +78,9 @@ def record_trapezoid(monkeypatch, arm):
 
 
 @pytest.mark.parametrize(("commanded", "delta", "joint1_speed", "velocity"), [
-    (-110.0, 30.0, 87.0, 67),   # normal step: 87 deg/s -> Profile 67
-    (70.0, 120.0, 116.0, 89),   # -50 -> +70 crossing: 116 deg/s -> Profile 89
-    (100.0, 30.0, 87.0, 67),
+    (-110.0, 30.0, 130.0, 100),  # normal step: 130 deg/s -> Profile 100
+    (70.0, 120.0, 174.0, 134),   # -50 -> +70 crossing: 174 deg/s -> Profile 134
+    (100.0, 30.0, 130.0, 100),
 ])
 def test_scan_views_raise_joint1_for_the_move_then_restore(
         monkeypatch, commanded, delta, joint1_speed, velocity):
@@ -86,13 +88,13 @@ def test_scan_views_raise_joint1_for_the_move_then_restore(
     monkeypatch.setattr(scan, "OmxFollower", scan.OmxFollower)  # restore after
     speed.configure_selective_speed()
     start = commanded - delta
-    arm = ProfileArm([start] + CAMERA, load="empty")  # 46 / 23
+    arm = ProfileArm([start] + CAMERA, load="empty")  # 68 / 23
     record_trapezoid(monkeypatch, arm)
     scan.move_to_scan_view(arm, np.radians([commanded] + CAMERA), commanded, delta)
     assert arm.events == [
         ("profile", velocity, 23, "joint1"),
         ("move", joint1_speed, 450, joint1_speed),
-        ("profile", 46, 23, "joint1"),
+        ("profile", 68, 23, "joint1"),
     ]
 
 
@@ -112,18 +114,18 @@ def test_scan_profile_is_restored_when_the_move_fails(monkeypatch):
     monkeypatch.setattr(speed.joint_trajectory, "move_joints_trapezoid", broken)
     with pytest.raises(RuntimeError):
         speed.move_to_scan_view(arm, np.radians([30.0, 0, 0, 0, 0]), 30.0, 30.0)
-    assert arm.events[-1] == ("profile", 46, 23, "joint1")
+    assert arm.events[-1] == ("profile", 68, 23, "joint1")
 
 
 @pytest.mark.parametrize("start", ["READY", "FOLDED"])
 def test_first_view_keeps_other_joints_under_the_load_profile(start):
     view = np.radians([-143.6] + CAMERA)  # calibrated -140 view
-    other = 0.95 * 46 * 1.374  # empty phase, every joint but joint1
+    other = 0.95 * 68 * 1.374  # empty phase, every joint but joint1
     lead_speed, _accel, joint1_speed, _a1 = speed.scan_move_plan(
-        getattr(scan.omx_robot, start), view, 87.0, other, 1000.0)
-    assert joint1_speed == pytest.approx(87.0) == lead_speed
+        getattr(scan.omx_robot, start), view, 130.0, other, 1000.0)
+    assert joint1_speed == pytest.approx(130.0) == lead_speed
     changes = np.abs(np.degrees(view - np.asarray(getattr(scan.omx_robot, start))))
-    assert np.max(changes[1:]) * 87.0 / changes[0] <= other  # joint4 42 / joint3 37
+    assert np.max(changes[1:]) * 130.0 / changes[0] <= other  # joint4 64 / joint3 56
 
 
 def test_move_led_by_another_joint_slows_to_its_profile(monkeypatch):
@@ -332,20 +334,18 @@ def test_scan_view_joints_respects_joint1_safe_limit():
 @pytest.mark.parametrize("load", ["empty", "held", "descent"])
 def test_motion_load_profiles_cover_their_speedup(load):
     speedup, velocity, acceleration = speed.MOTION_LOADS[load]
-    # the servo profile must follow the time-scaled moves (descent = default)
-    if load != "descent":
-        assert velocity * 1.374 >= speedup * 41.2 - 1e-6
-        assert acceleration * 21.46 >= speedup ** 2 * 215.0 - 1e-6
-    # graded by load; acceleration stays below the official 25 that tripped
-    assert acceleration < 25
+    # velocity follows the speedup; acceleration is capped instead (the
+    # arm floors each move at it), below the official 25 that tripped
+    assert velocity * 1.374 >= speedup * 41.2 - 1e-6
+    assert acceleration <= 23
 
 
 def test_motion_load_grading():
     from omx_f import config as omx_config
 
-    # grasp -> bin -> release and release -> next hover: both 1.5x
-    assert speed.MOTION_LOADS["empty"][0] == pytest.approx(1.5)
-    assert speed.MOTION_LOADS["held"][0] == pytest.approx(1.5)
+    # everything but the descent / grasp: 1.5 x 1.5 on top of the default
+    assert speed.MOTION_LOADS["empty"][0] == pytest.approx(2.25)
+    assert speed.MOTION_LOADS["held"][0] == pytest.approx(2.25)
     assert speed.MOTION_LOADS["descent"] == (
         1.0, omx_config.PROFILE_VELOCITY, omx_config.PROFILE_ACCELERATION)
 
@@ -357,39 +357,54 @@ def load_arm(monkeypatch):
     base = speed.LoadAwareOmxFollower.__base__
     monkeypatch.setattr(base, "move_joints",
                         lambda self, q, duration=None, *, speed=None:
-                        calls.append(("move", duration, speed)))
+                        calls.append(("move", round(duration, 3), speed)))
     for name in ("MAX_JOINT_SPEED_DPS", "MAX_JOINT_ACCEL_DPS2"):
         monkeypatch.setattr(speed.joint_trajectory, name,
                             getattr(speed.joint_trajectory, name))
     arm = object.__new__(speed.LoadAwareOmxFollower)
     arm.set_profile = lambda v, a, joints=None: calls.append(("profile", v, a, tuple(joints)))
+    arm.joints = lambda: np.zeros(5)
     arm.calls = calls
     return arm
 
 
-def test_load_aware_arm_scales_moves_and_profile(load_arm):
+def deg(joint1):
+    return np.radians([joint1, 0, 0, 0, 0])
+
+
+def test_load_aware_arm_scales_moves_and_floors_them_at_the_profile(load_arm):
     load_arm.set_load("empty")
-    load_arm.move_joints(np.zeros(5), duration=3.0)
-    load_arm.move_joints(np.zeros(5))  # driver default speed, also scaled
-    load_arm.set_load("empty")         # same phase: no bus writes
+    load_arm.move_joints(deg(60), duration=3.0)   # long: full 2.25x
+    load_arm.move_joints(deg(10), duration=0.5)   # short: acceleration floor
+    load_arm.move_joints(deg(60))                 # driver default speed, scaled
+    load_arm.set_load("empty")                    # same phase: no bus writes
     load_arm.set_load("descent")
-    load_arm.move_joints(np.zeros(5), duration=3.0)
+    load_arm.move_joints(deg(60), duration=3.0)   # untouched
     joints = ("joint1", "joint2", "joint3", "joint4", "joint5")  # never the gripper
+    accel_floor = round(math.sqrt(5.7735 * 10 / (23 * 21.46)), 3)
+    default = 60 / 20.0 * 1.875  # omx_f duration_for at 20 deg/s
     assert load_arm.calls == [
-        ("profile", 46, 23, joints),
-        ("move", pytest.approx(2.0), None),
-        ("move", None, pytest.approx(30.0)),
+        ("profile", 68, 23, joints),
+        ("move", round(3.0 / 2.25, 3), None),
+        ("move", accel_floor, None),
+        ("move", round(default / 2.25, 3), None),
         ("profile", 30, 10, joints),
         ("move", 3.0, None),
     ]
-    assert speed.joint_trajectory.MAX_JOINT_SPEED_DPS == pytest.approx(41.2)
+    assert speed.joint_trajectory.MAX_JOINT_SPEED_DPS == pytest.approx(41.2, abs=0.05)
 
 
-def test_held_phase_raises_trajectory_limits_by_speedup(load_arm):
+def test_load_aware_arm_never_exceeds_the_profile_speed(load_arm):
     load_arm.set_load("held")
-    s = speed.MOTION_LOADS["held"][0]
-    assert speed.joint_trajectory.MAX_JOINT_SPEED_DPS == pytest.approx(41.2 * s)
-    assert speed.joint_trajectory.MAX_JOINT_ACCEL_DPS2 == pytest.approx(215.0 * s * s)
+    load_arm.move_joints(deg(150), duration=2.0)   # 2.0 / 2.25 would be too fast
+    (_p, (_m, seconds, _s)) = load_arm.calls
+    assert seconds == pytest.approx(1.875 * 150 / (68 * 1.374), abs=1e-3)
+
+
+def test_held_phase_trajectory_limits_follow_the_profile(load_arm):
+    load_arm.set_load("held")
+    assert speed.joint_trajectory.MAX_JOINT_SPEED_DPS == pytest.approx(68 * 1.374)
+    assert speed.joint_trajectory.MAX_JOINT_ACCEL_DPS2 == pytest.approx(23 * 21.46)
 
 
 def test_continuous_moves_follow_the_load_speedup(monkeypatch):
@@ -402,6 +417,9 @@ def test_continuous_moves_follow_the_load_speedup(monkeypatch):
     monkeypatch.setattr(speed.joint_trajectory, "plan", fake_plan)
     monkeypatch.setattr(speed.joint_trajectory, "stream", lambda *_a: 0)
     monkeypatch.setattr(speed.joint_trajectory, "sample_path", lambda *_a: [])
+    # limits far above these moves: every segment keeps the full speedup
+    monkeypatch.setattr(speed.joint_trajectory, "MAX_JOINT_SPEED_DPS", 1e6)
+    monkeypatch.setattr(speed.joint_trajectory, "MAX_JOINT_ACCEL_DPS2", 1e6)
 
     class Arm:
         hz = 100.0
@@ -425,7 +443,7 @@ def test_scan_view_on_the_descent_profile_raises_and_restores_both(monkeypatch):
     arm = ProfileArm([-50.0] + CAMERA, load="descent")  # 30 / 10
     record_trapezoid(monkeypatch, arm)
     speed.move_to_scan_view(arm, np.radians([70.0] + CAMERA), 70.0, 120.0)
-    assert arm.events[0] == ("profile", 89, 23, "joint1")
+    assert arm.events[0] == ("profile", 134, 23, "joint1")
     assert arm.events[-1] == ("profile", 30, 10, "joint1")
 
 
@@ -437,3 +455,125 @@ def test_load_aware_arm_replaces_only_the_real_driver(monkeypatch):
     monkeypatch.setattr(scan, "OmxFollower", speed.LoadAwareOmxFollower.__base__)
     speed.install_load_aware_arm()
     assert scan.OmxFollower is speed.LoadAwareOmxFollower
+
+
+@pytest.mark.parametrize(("from_bin_hover", "split", "skip"), [
+    (True, True, False),    # after a release: stop at +80 mm (fast), then descend (1x)
+    (False, True, False),   # the first pumpkin (from the scan view): the same
+    (True, False, True),    # split turned off: the old merged move
+])
+def test_every_pumpkin_stops_at_plus80_before_the_descent(
+        monkeypatch, from_bin_hover, split, skip):
+    monkeypatch.setattr(speed, "_direct_hover_pending", from_bin_hover)
+    monkeypatch.setattr(speed, "SPLIT_HOVER_TRAVEL_FROM_DESCENT", split)
+    monkeypatch.setattr(speed, "ENABLE_SKIP_HIGH_APPROACH", True)
+    assert speed.should_skip_high_approach() is skip
+
+
+def test_release_opens_with_the_gripper_profile_off_then_restores(monkeypatch):
+    from omx_f import config as omx_config
+
+    events = []
+
+    class Arm:
+        def set_profile(self, v, a, joints=None):
+            events.append(("profile", v, a, joints))
+
+        def gripper(self, value, duration, stall_guard, wait):
+            events.append(("gripper", value, duration, stall_guard, wait))
+
+    speed.release_gripper(Arm(), 0.37)
+    assert events == [
+        ("profile", 0, 0, "gripper"),          # 0 = no profile limit
+        ("gripper", 0.37, pytest.approx(0.25), True, True),
+        ("profile", omx_config.PROFILE_VELOCITY, omx_config.PROFILE_ACCELERATION,
+         "gripper"),
+    ]
+    assert speed.BIN_DROP_SETTLE_SEC == 0.0  # no wait at the drop pose
+
+
+def test_release_restores_the_gripper_profile_on_error():
+    events = []
+
+    class Arm:
+        def set_profile(self, v, a, joints=None):
+            events.append((v, a))
+
+        def gripper(self, *_a, **_k):
+            raise RuntimeError("bus error")
+
+    with pytest.raises(RuntimeError):
+        speed.release_gripper(Arm(), 0.37)
+    assert events[-1] != (0, 0)
+
+
+def test_high_approach_is_a_trapezoid_on_the_load_profile(monkeypatch):
+    calls = []
+    monkeypatch.setattr(speed.joint_trajectory, "move_joints_trapezoid",
+                        lambda arm, target, s, a, **k: calls.append((s, a, k)))
+    arm = ProfileArm([0.0] * 5, load="empty")  # 68 / 23
+    speed.move_to_high_approach(arm, np.radians([10.0, 75.9, 0, 0, 0]), 3.46)
+    (s, a, limits), = calls
+    assert s == pytest.approx(0.95 * 68 * 1.374)        # 88.8 deg/s
+    assert a == pytest.approx(450.0)                     # < 0.95 * 23 units
+    assert limits == {"max_speed_dps": s, "max_accel_dps2": a}
+    assert arm.events == []  # no profile change: it stays in the phase's limits
+    # 75.9 deg: 75.9 / 88.8 + 88.8 / 450 = 1.05 s (60 deg/s: 1.40 s)
+    assert 75.9 / s + s / a == pytest.approx(1.05, abs=0.01)
+
+
+def test_high_approach_quintic_when_trapezoid_is_off(monkeypatch):
+    monkeypatch.setattr(speed, "HIGH_APPROACH_TRAPEZOID", False)
+    moves = []
+
+    class Arm:
+        def move_joints(self, target, duration):
+            moves.append(duration)
+
+    speed.move_to_high_approach(Arm(), np.zeros(5), 3.46)
+    assert moves == [3.46]
+
+
+def test_continuous_move_steps_down_until_its_plan_fits(monkeypatch):
+    tried = []
+
+    def fake_plan(_start, _targets, durations, caps, _hz):
+        tried.append(round(3.0 / durations[0], 3))
+        if len(tried) == 1 or durations[0] < 2.0:  # per-segment try fails,
+            raise ValueError("too fast")           # then > 1.5x is too fast
+        return durations, None, None
+
+    monkeypatch.setattr(speed.joint_trajectory, "plan", fake_plan)
+    monkeypatch.setattr(speed.joint_trajectory, "stream", lambda *_a: 0)
+    monkeypatch.setattr(speed.joint_trajectory, "sample_path", lambda *_a: [])
+
+    class Arm:
+        hz = 100.0
+        time_scale = 2.25
+
+        def joints(self):
+            return np.zeros(5)
+
+        def check_limits(self, q, _current):
+            return np.asarray(q, dtype=float)
+
+        def _write(self, _q):
+            pass
+
+    speed.joint_trajectory.move_joints_continuous(Arm(), [(np.ones(5), 3.0)], [])
+    # per-segment first, then shared steps from 2.25 down to the fastest fit
+    assert tried[1] == 2.25 and tried[-1] == 1.5
+
+
+def test_short_lift_does_not_slow_the_long_fold_after_it(monkeypatch):
+    jt = speed.joint_trajectory
+    monkeypatch.setattr(jt, "MAX_JOINT_SPEED_DPS", 68 * 1.374)
+    monkeypatch.setattr(jt, "MAX_JOINT_ACCEL_DPS2", 23 * 21.46)
+    start = np.zeros(5)
+    lift = np.radians([0, 0, 0, 15.7, 0])     # short: acceleration floor 0.43 s
+    fold = lift + np.radians([0, 32.8, 0, 0, 0])  # long: speed floor 0.66 s
+    s_lift, s_fold = jt.segment_speedups(start, [lift, fold], [0.72, 1.5], 2.25)
+    assert s_fold == pytest.approx(2.25)       # the fold keeps the full speedup
+    assert 1.0 < s_lift < 2.25                 # the lift stops at its floor
+    assert 0.72 / s_lift == pytest.approx(
+        math.sqrt(5.7735 * 15.7 / (23 * 21.46)), abs=1e-6)

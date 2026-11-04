@@ -58,6 +58,10 @@ GRIPPER_CLOSE_DURATION_SEC = 1.5  # current-limited: stops on the pumpkin
 # Lift approximately 40 mm clear of the floor, then pass that waypoint without
 # stopping as the arm folds in the pumpkin's direction.
 LIFT_TO_FOLD_VIA_CLEARANCE_M = 0.040
+# The direct lift (grasp -> ~+40 mm) runs this much faster again, on top of
+# the held phase's speedup: its requested time and its 0.8 s floor are both
+# divided; the servo-profile floors stay, so it never exceeds the profile.
+LIFT_EXTRA_SPEEDUP = 1.5
 LIFT_TO_FOLD_VIA_SPEED_DPS = 5.0
 
 _BIN_HOVER_JOINTS: np.ndarray | None = None
@@ -75,6 +79,11 @@ def set_motion_load(arm, load: str) -> None:
     set_load = getattr(arm, "set_load", None)
     if set_load is not None:
         set_load(load)
+
+
+def move_to_high_approach(arm, target, duration: float) -> None:
+    """The move to +80 mm above the pumpkin; v4 installs a faster one."""
+    arm.move_joints(target, duration=duration)
 
 
 def next_target_approach_completed() -> None:
@@ -168,10 +177,10 @@ def plan_direct_lift_to_escape(arm, actual_start, joints_stages, prealign):
         / SERVO_PROFILE_ACCELERATION_DPS2
     )
     duration = max(
-        requested,
+        requested / LIFT_EXTRA_SPEEDUP,
         velocity_floor,
         acceleration_floor,
-        LIFT_STEP_MIN_DURATION_SEC,
+        LIFT_STEP_MIN_DURATION_SEC / LIFT_EXTRA_SPEEDUP,
     )
     fold_duration = max(
         HELD_FOLD_MIN_DURATION_SEC,
@@ -1135,10 +1144,7 @@ def harvest_one_direct(
         arm.move_joints(prealign, duration=prealign_duration)
         next_target_approach_completed()
         if not skip_high_approach:
-            arm.move_joints(
-                joints_stages[0],
-                duration=high_approach_duration,
-            )
+            move_to_high_approach(arm, joints_stages[0], high_approach_duration)
             high_approach_was_commanded = True
     use_staged_final_approach = not use_continuous_to_grasp
     # The descent to grasp keeps the default speed and servo profile.

@@ -46,8 +46,11 @@ SCAN_ROTATION_DURATION_FACTOR = (
 # Crossing: speed x2 at the same acceleration (a full 2x in time would need
 # 800 deg/s^2 = 38 units, far past the official 25 that tripped the supply).
 # 30 deg 0.81 -> 0.54 s, crossing 2.36 -> 1.29 s, FOLDED -> -140 view ~1.85 s.
-SCAN_TRAPEZOID_SPEED_DPS = 87.0
-SCAN_CROSSING_SPEED_DPS = 116.0
+# Then 1.5x again in speed (130 / 174 deg/s) at the same 450 deg/s^2: the
+# 30 deg steps are acceleration-bound (0.54 -> 0.52 s), the crossing
+# 1.30 -> 1.08 s, FOLDED -> -140 view 1.85 -> 1.39 s.
+SCAN_TRAPEZOID_SPEED_DPS = 130.0
+SCAN_CROSSING_SPEED_DPS = 174.0
 SCAN_TRAPEZOID_ACCEL_DPS2 = 450.0
 SCAN_PROFILE_HEADROOM = 0.95
 PROFILE_VELOCITY_UNIT_DPS = 1.374      # 0.229 rpm
@@ -55,21 +58,20 @@ PROFILE_ACCEL_UNIT_DPS2 = 21.46        # 214.577 rev/min^2
 DESCENT_DURATION_FACTOR = 0.90
 MIN_ROTATION_DURATION_SEC = 2.0
 
-# Load-graded arm speed, everything but the descent to grasp. Each phase runs
-# commanded move times `speedup` x faster and raises the servo profile of the
-# 5 joints (not the gripper) to follow: velocity x speedup, acceleration x
-# speedup^2. Sharp accelerations trip the power supply (omx_f/config.py: the
-# official 50/25 did): 1.5x = acceleration 2.25x, 23 < 25 units. The empty
-# arm (incl. release -> next pumpkin's hover) and, by request, the held
-# pumpkin (grasp -> bin -> release) both run 1.5x; watch the grip for slip
-# and lower "held" first if it slips or trips. The descent keeps the default
-# profile and timing.
-# Scan-view trapezoids and the gripper keep their own speeds.
+# Load-graded arm speed, everything but the descent to grasp (and the grasp
+# itself). Each phase runs commanded move times `speedup` x faster on a
+# raised servo profile of the 5 joints (not the gripper), but never faster
+# than that profile allows: LoadAwareOmxFollower floors every quintic move at
+# its peak speed (1.875 x average) and peak acceleration (5.77 x delta / T^2).
+# Velocity rises with the speedup; acceleration stays at 23 units (494 deg/s^2,
+# below the official 25 that tripped the supply, omx_f/config.py). So long
+# moves get the full 2.25x (= 1.5 x 1.5), short ones stop at the acceleration
+# floor. The descent keeps the default profile and timing.
 # Units: velocity 1.374 deg/s, acceleration 21.46 deg/s^2.
 MOTION_LOADS = {
     # load: (speedup, Profile Velocity, Profile Acceleration)
-    "empty": (1.5, 46, 23),
-    "held": (1.5, 46, 23),
+    "empty": (2.25, 68, 23),      # 93.4 deg/s, 494 deg/s^2
+    "held": (2.25, 68, 23),
     "descent": (1.0, 30, 10),
 }
 
@@ -95,8 +97,15 @@ BIN_SETTLE_SEC = 0.7
 # Short pause after an arm-motion waypoint.  The separate 0.7 s fruit-release
 # wait remains unchanged so the pumpkin can clear the gripper.
 BIN_WAYPOINT_SETTLE_SEC = 0.3
-# Release opening from the base 3.0 s: 3.0 s / 4.0 = 0.75 s (was 1.0 s).
-BIN_RELEASE_GRIPPER_SPEEDUP = 4.0
+# Release right at the drop pose, no settle wait first (it drops into the
+# bin; the arm's last fraction of a degree does not matter). Was the 0.3 s
+# waypoint settle, which the faster held moves tended to use up.
+BIN_DROP_SETTLE_SEC = 0.0
+# Release opening from the base 3.0 s: 3.0 s / 12.0 = 0.25 s (was 0.75 s).
+# The gripper servo's profile (30 / 10: 41 deg/s, 215 deg/s^2) could not
+# follow even 0.75 s, so it is off (0 = no limit) for the release only and
+# restored after; the gripper's current limit still bounds its force.
+BIN_RELEASE_GRIPPER_SPEEDUP = 12.0  # 0.25 s (8.0 = 0.375 s)
 BIN_RELEASE_GRIPPER_DURATION_SEC = (
     scan.grasp.GRIPPER_OPEN_DURATION_SEC / BIN_RELEASE_GRIPPER_SPEEDUP
 )
@@ -121,6 +130,14 @@ ENABLE_ADAPTIVE_SCAN_EARLY_EXIT = False
 ENABLE_CONTINUOUS_SAFE_APPROACH = False
 ENABLE_DIRECT_FINAL_APPROACH = True
 ENABLE_SKIP_HIGH_APPROACH = True
+# Every pumpkin: stop at +80 mm above it (that travel is fast; only the
+# descent from +80 mm stays 1x), the first one like the rest.
+SPLIT_HOVER_TRAVEL_FROM_DESCENT = True
+# That move to +80 mm is a trapezoid at the load phase's servo profile, not
+# the quintic (which peaks at 1.875x its average): the same joint-space path,
+# ~76 deg in ~1.4 s instead of ~2.3 s. The descent from +80 mm is unchanged.
+HIGH_APPROACH_TRAPEZOID = True
+HIGH_APPROACH_ACCEL_DPS2 = 450.0
 ENABLE_CONTINUOUS_HELD_TRANSPORT = False
 ENABLE_CONTINUOUS_APPROACH_TO_GRASP = False
 ENABLE_DIRECT_LIFT_TO_ESCAPE = True
@@ -192,6 +209,12 @@ def should_use_direct_final_approach() -> bool:
 
 
 def should_skip_high_approach() -> bool:
+    # Skipping the +80 mm stop merged the move to the pumpkin with the descent,
+    # all at the descent's 1x. Every pumpkin (the first from the scan view,
+    # the rest from bin hover) stops at +80 mm (fast trapezoid), then
+    # descends at 1x.
+    if SPLIT_HOVER_TRAVEL_FROM_DESCENT:
+        return False
     return bool(ENABLE_SKIP_HIGH_APPROACH)
 
 
@@ -578,6 +601,27 @@ def move_to_scan_view(arm, view_joints, commanded_deg, delta_deg) -> None:
             arm.set_profile(velocity, acceleration, joints="joint1")
 
 
+def move_to_high_approach(arm, target, duration: float) -> None:
+    """+80 mm above the pumpkin: a trapezoid at 95 % of the load phase's
+    servo profile (HIGH_APPROACH_TRAPEZOID), else v2's quintic."""
+    if not HIGH_APPROACH_TRAPEZOID:
+        arm.move_joints(target, duration=duration)
+        return
+    velocity, acceleration = active_profile(arm)
+    speed_dps = SCAN_PROFILE_HEADROOM * velocity * PROFILE_VELOCITY_UNIT_DPS
+    accel_dps2 = min(HIGH_APPROACH_ACCEL_DPS2,
+                     SCAN_PROFILE_HEADROOM * acceleration * PROFILE_ACCEL_UNIT_DPS2)
+    lead = float(np.max(np.abs(np.degrees(
+        np.asarray(target, dtype=float) - np.asarray(arm.joints(), dtype=float)))))
+    peak = min(speed_dps, math.sqrt(lead * accel_dps2))  # triangle if short
+    seconds = lead / peak + peak / accel_dps2 if lead > 0 else 0.0
+    print(f"[상공 이동] +80mm까지 사다리꼴 이동: 최대 관절 변화 {lead:.1f}도, "
+          f"약 {seconds:.2f}초 (기존 quintic {duration:.2f}초)")
+    joint_trajectory.move_joints_trapezoid(
+        arm, target, speed_dps, accel_dps2,
+        max_speed_dps=speed_dps, max_accel_dps2=accel_dps2)
+
+
 class LoadAwareOmxFollower(scan.OmxFollower):
     """OmxFollower whose move_joints (also park/ready) runs at the load
     phase's speedup on the matching servo profile; see MOTION_LOADS."""
@@ -598,17 +642,31 @@ class LoadAwareOmxFollower(scan.OmxFollower):
         self.set_profile(velocity, acceleration,
                          joints=list(scan.omx_robot.JOINT_IDS))
         self.load, self.time_scale = load, speedup
-        joint_trajectory.set_speedup(speedup)
+        self.speed_limit_dps = velocity * PROFILE_VELOCITY_UNIT_DPS
+        self.accel_limit_dps2 = acceleration * PROFILE_ACCEL_UNIT_DPS2
+        joint_trajectory.set_profile_limits(
+            self.speed_limit_dps, self.accel_limit_dps2)
         print(f"[속도] {load}: x{speedup:.2f} "
               f"(Profile 속도 {velocity} / 가속 {acceleration})")
 
     def move_joints(self, q_goal, duration=None, *, speed=None):
-        if duration:
-            duration = float(duration) / self.time_scale
-        else:
-            speed = (scan.omx_robot.MAX_VEL_DEG_S if speed is None else speed) \
-                * self.time_scale
-        return super().move_joints(q_goal, duration, speed=speed)
+        if self.time_scale == 1.0:
+            return super().move_joints(q_goal, duration, speed=speed)
+        delta = float(np.max(np.abs(
+            np.asarray(q_goal, dtype=float) - np.asarray(self.joints(), dtype=float))))
+        if not duration:
+            default = scan.omx_robot.MAX_VEL_DEG_S if speed is None else speed
+            duration = scan.omx_robot.duration_for(
+                [delta], math.radians(default))  # what the driver would use
+        delta_deg = math.degrees(delta)
+        duration = max(  # never past the profile: quintic peak speed / accel
+            float(duration) / self.time_scale,
+            v2.QUINTIC_PEAK_VELOCITY_FACTOR * delta_deg / self.speed_limit_dps,
+            math.sqrt(v2.QUINTIC_PEAK_ACCELERATION_FACTOR * delta_deg
+                      / self.accel_limit_dps2),
+            0.01,
+        )
+        return super().move_joints(q_goal, duration)
 
 
 def install_load_aware_arm() -> None:
@@ -658,6 +716,7 @@ def configure_selective_speed() -> None:
     )
     v2.direct_final_approach_enabled = should_use_direct_final_approach
     v2.skip_high_approach_enabled = should_skip_high_approach
+    v2.move_to_high_approach = move_to_high_approach
     v2.continuous_approach_to_grasp_enabled = (
         should_use_continuous_approach_to_grasp
     )
@@ -692,6 +751,24 @@ def park_at_target_speed(arm) -> None:
         _last_pumpkin_cleanup_completed = False
         _direct_last_park_pending = False
         _direct_last_park_duration = None
+
+
+def release_gripper(arm, value: float) -> None:
+    """Open to `value` in BIN_RELEASE_GRIPPER_DURATION_SEC with the gripper
+    servo's profile off (0 = no limit), then the driver default again."""
+    from omx_f import config as omx_config
+
+    set_profile = getattr(arm, "set_profile", None)
+    gripper = scan.omx_robot.GRIPPER
+    if set_profile is not None:
+        set_profile(0, 0, joints=gripper)
+    try:
+        arm.gripper(value, duration=BIN_RELEASE_GRIPPER_DURATION_SEC,
+                    stall_guard=True, wait=True)
+    finally:
+        if set_profile is not None:
+            set_profile(omx_config.PROFILE_VELOCITY,
+                        omx_config.PROFILE_ACCELERATION, joints=gripper)
 
 
 def deposit_open_then_rise(
@@ -764,17 +841,11 @@ def deposit_open_then_rise(
             min_duration=BIN_DESCENT_MIN_DURATION_SEC,
         ),
     )
-    settle_after_arm_move(
-        arm, v2._BIN_DROP_JOINTS, BIN_WAYPOINT_SETTLE_SEC
-    )
+    if BIN_DROP_SETTLE_SEC > 0.0:
+        settle_after_arm_move(arm, v2._BIN_DROP_JOINTS, BIN_DROP_SETTLE_SEC)
 
     print("[적재] 그리퍼를 열어 주황 호박을 놓습니다.")
-    arm.gripper(
-        default_gripper_value,
-        duration=BIN_RELEASE_GRIPPER_DURATION_SEC,
-        stall_guard=True,
-        wait=True,
-    )
+    release_gripper(arm, default_gripper_value)
     # This wait is for fruit release, not joint settling; keep it fixed.
     time.sleep(BIN_SETTLE_SEC)
     v2.set_motion_load(arm, "empty")  # released: the empty-arm speed again
