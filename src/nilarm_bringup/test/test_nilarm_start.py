@@ -147,6 +147,8 @@ def test_ready_requests_one_prescan_after_checks_and_still_enables(tmp_path):
     calls = result.calls
     last_check = max(i for i, c in enumerate(calls) if c.startswith('ros2 action info'))
     assert calls.index(prescans(result)[0]) > last_check  # only after readiness
+    enable = next(i for i, c in enumerate(calls) if '/camera_drive/enable' in c and 'call' in c)
+    assert calls.index(prescans(result)[0]) < enable  # arm first, then Pinky departs
     assert 'pre-scan: OMX scanning' in result.stdout
 
 
@@ -214,3 +216,27 @@ def test_runner_pattern_matches_real_server_command_lines():
                    'arm_control_pkg/harvest_action_server --ros-args')
     assert not matches('python3 -m arm_control_pkg.pumpkin_harvest.fake_harvest_action_server')
     assert not matches('bash /home/u/NILARM/scripts/run_harvest_server.sh start')
+
+
+# --- NILARM_FAST=1: ksam_nilarm_7th on the checked standby launch -----------
+
+def test_fast_prescans_first_skips_checks_then_enables(tmp_path):
+    result, enables, ssh = run(tmp_path, NILARM_FAST='1', NILARM_REMOTE_HARVEST='0')
+    assert result.returncode == 0 and len(enables) == 1, result.stderr
+    assert result.calls[0].startswith('ros2 service call /harvest/prescan')  # arm first
+    assert not any(c.startswith(('ros2 node', 'ros2 topic', 'ros2 action')) for c in result.calls)
+    assert len(prescans(result)) == 1 and ssh == []
+
+
+def test_fast_prescan_failure_runs_full_checks_and_never_prescans_twice(tmp_path):
+    result, enables, ssh = run(tmp_path, NILARM_FAST='1', NILARM_REMOTE_HARVEST='0',
+                               STUB_PRESCAN_OK='0')
+    assert result.returncode == 0 and len(enables) == 1
+    assert any(c.startswith('ros2 action info') for c in result.calls)
+    assert len(prescans(result)) == 1
+
+
+def test_fast_prescan_failure_and_not_ready_never_enables(tmp_path):
+    result, enables, ssh = run(tmp_path, NILARM_FAST='1', NILARM_REMOTE_HARVEST='0',
+                               STUB_PRESCAN_OK='0', STUB_HARVEST='0')
+    assert result.returncode == 1 and enables == []

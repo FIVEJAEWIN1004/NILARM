@@ -12,6 +12,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import time
 
 import pytest
 
@@ -41,6 +42,13 @@ exit 99
 NILARM_STUB = r'''#!/usr/bin/env bash
 echo "nilarm ROS_DOMAIN_ID=$ROS_DOMAIN_ID args=$*" >> "$STUB_LOG"
 echo "nilarm-env PRESCAN=${NILARM_PRESCAN-unset} REMOTE=${NILARM_REMOTE_HARVEST-unset}" >> "$STUB_LOG"
+# Standby (ksam_nilarm_ready): stay up like the real launch.
+[[ "$NILARM_AUTO_START" == 0 ]] && exec -a "ros2 launch competition.launch.py" sleep 30
+exit 0
+'''
+START_STUB = r'''#!/usr/bin/env bash
+echo "nilarm-start FAST=${NILARM_FAST-unset} ARM=${NILARM_ARM-unset} REMOTE=${NILARM_REMOTE_HARVEST-unset} LAUNCH=${NILARM_LAUNCH_PID-unset}" >> "$STUB_LOG"
+exit "${STUB_START_RC:-0}"
 '''
 
 
@@ -50,9 +58,12 @@ def run_ksam(tmp_path, remote_env='NILARM_LAPTOP_USER=lapuser\nNILARM_LAPTOP_HOS
     (repo / 'scripts').mkdir(parents=True)
     shutil.copy(KSAM, repo / 'scripts' / KSAM.name)
     write_exe(repo / 'src' / 'nilarm_bringup' / 'scripts' / 'nilarm', NILARM_STUB)
+    write_exe(repo / 'src' / 'nilarm_bringup' / 'scripts' / 'nilarm-start', START_STUB)
     if remote_env is not None:
         (repo / '.nilarm_remote_env').write_text(remote_env)
     write_exe(tmp_path / 'bin' / 'ssh', SSH_STUB)
+    # pgrep: "another nilarm already running?" (the real one would also see pytest)
+    write_exe(tmp_path / 'bin' / 'pgrep', '#!/usr/bin/env bash\nexit "${STUB_PGREP_RC:-1}"\n')
     log = tmp_path / 'calls.log'
     log.write_text('')
     env = {k: v for k, v in os.environ.items()
@@ -64,7 +75,34 @@ def run_ksam(tmp_path, remote_env='NILARM_LAPTOP_USER=lapuser\nNILARM_LAPTOP_HOS
                             env=env, capture_output=True, text=True, timeout=30)
     result.calls = log.read_text().splitlines()
     result.nilarm = [c for c in result.calls if c.startswith('nilarm ')]
+    result.repo = repo
     return result
+
+
+def standby_pid(result):
+    path = result.repo / '.nilarm_logs' / 'standby.pid'
+    return int(path.read_text()) if path.exists() else None
+
+
+def kill_group(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def fake_standby(tmp_path, seconds=30):
+    """A running 'launch' (own process group) recorded as ksam_nilarm_ready's standby."""
+    # Detached like the real one (reparented to init, so it is reaped on exit).
+    pid = int(subprocess.run(
+        ['bash', '-c', f'setsid bash -c \'exec -a "ros2 launch competition.launch.py" '
+         f'sleep {seconds}\' >/dev/null 2>&1 & echo $!'],
+        capture_output=True, text=True).stdout)
+    logs = tmp_path / 'repo' / '.nilarm_logs'
+    logs.mkdir(parents=True, exist_ok=True)
+    (logs / 'standby.pid').write_text(f'{pid}\n')
+    (logs / 'standby.log').write_text('')
+    return pid
 
 
 def test_is_a_pinky_command_that_execs_repo_nilarm():
@@ -134,18 +172,77 @@ def test_setup_pinky_installs_the_command_link():
             in SETUP.read_text())
 
 
-def test_warmup_is_one_laptop_warmup_call_and_never_launches_pinky(tmp_path):
+def test_warmup_starts_disabled_standby_launch_and_only_verifies(tmp_path):
     result = run_ksam(tmp_path, args=('--warmup',))
-    assert result.returncode == 0, result.stderr
-    ssh = [c for c in result.calls if c.startswith('ssh')]
-    assert len(ssh) == 1 and ssh[0].endswith('run_harvest_server.sh" warmup')
-    assert result.nilarm == [] and '준비 완료' in result.stdout
+    pid = standby_pid(result)
+    try:
+        assert result.returncode == 0, result.stderr
+        ssh = [c for c in result.calls if c.startswith('ssh')]
+        assert len(ssh) == 1 and ssh[0].endswith('run_harvest_server.sh" warmup')
+        log = tmp_path / 'calls.log'
+        for _ in range(50):  # the standby stub logs from the background
+            if 'nilarm ROS_DOMAIN_ID=99 args=' in log.read_text():
+                break
+            time.sleep(0.1)
+        assert 'nilarm ROS_DOMAIN_ID=99 args=' in log.read_text().splitlines()
+        # never arms: only checks, against the standby launch
+        assert f'nilarm-start FAST=unset ARM=0 REMOTE=0 LAUNCH={pid}' in result.calls
+        assert os.getpgid(pid) == pid  # own group: stop/Ctrl+C reaches every node
+        assert '준비 완료' in result.stdout
+    finally:
+        kill_group(pid)
+
+
+def test_warmup_check_failure_stops_standby_and_fails(tmp_path):
+    result = run_ksam(tmp_path, args=('--warmup',), STUB_START_RC='1')
+    assert result.returncode == 1 and 'Pinky 점검 실패' in result.stderr
+    assert standby_pid(result) is None
+    assert subprocess.run(['pgrep', '-f', str(result.repo)], capture_output=True).stdout == b''
 
 
 def test_warmup_failure_reports_and_never_launches_pinky(tmp_path):
     result = run_ksam(tmp_path, args=('--warmup',), STUB_WARMUP_RC='255')
     assert result.returncode == 1 and result.nilarm == []
     assert '노트북 SSH 연결 실패/끊김' in result.stderr
+
+
+def test_warmup_refuses_when_another_nilarm_runs(tmp_path):
+    result = run_ksam(tmp_path, args=('--warmup',), STUB_PGREP_RC='0')
+    assert result.returncode == 1 and '이미 실행 중' in result.stderr
+    assert result.nilarm == [] and standby_pid(result) is None
+
+
+def test_match_with_standby_skips_ssh_and_launch_and_arms_it(tmp_path):
+    pid = fake_standby(tmp_path, seconds=1)
+    result = run_ksam(tmp_path, args=())
+    assert result.returncode == 0, result.stderr
+    assert not any(c.startswith('ssh') for c in result.calls) and result.nilarm == []
+    # arms (ARM unset) the standby launch; the pre-scan is nilarm-start's own
+    assert result.calls == [f'nilarm-start FAST=1 ARM=unset REMOTE=0 LAUNCH={pid}']
+    assert '대기 중인 Pinky launch 사용' in result.stdout
+    assert standby_pid(result) is None
+
+
+def test_match_with_standby_arm_failure_keeps_it_disabled_and_fails(tmp_path):
+    pid = fake_standby(tmp_path)
+    try:
+        result = run_ksam(tmp_path, args=(), STUB_START_RC='1')
+        assert result.returncode == 1 and '출발 점검 실패' in result.stderr
+        os.kill(pid, 0)  # still standing by, DISABLED
+    finally:
+        kill_group(pid)
+
+
+def test_match_with_launch_args_replaces_standby(tmp_path):
+    pid = fake_standby(tmp_path)
+    try:
+        result = run_ksam(tmp_path)  # args=('--x',)
+        assert result.returncode == 0, result.stderr
+        assert '대기 중인 Pinky launch 종료' in result.stdout  # standby stopped first
+        assert not pathlib.Path(f'/proc/{pid}').exists()
+        assert result.nilarm == ['nilarm ROS_DOMAIN_ID=99 args=--x']
+    finally:
+        kill_group(pid)
 
 
 def test_ksam_nilarm_ready_is_the_warmup_command():

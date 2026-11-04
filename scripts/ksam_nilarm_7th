@@ -41,15 +41,74 @@ laptop() {  # $1 = runner command, $2 = timeout s; 0 ok, 127 workspace missing, 
         "[ -f \"${runner}\" ] || exit 127; ROS_DOMAIN_ID=${ROS_DOMAIN_ID} bash \"${runner}\" $1"
 }
 
-if [[ "$1" == "--warmup" ]]; then  # ksam_nilarm_ready: server only, arm stays still
+# Standby: ksam_nilarm_ready's Pinky launch, drive DISABLED, all checks passed.
+scripts="${repo}/src/nilarm_bringup/scripts"
+standby_pid_file="${repo}/.nilarm_logs/standby.pid"
+standby_log="${repo}/.nilarm_logs/standby.log"
+standby_pid() {  # prints the standby launch pid if it is still running
+    local pid
+    pid="$(cat "${standby_pid_file}" 2>/dev/null)"
+    [[ -n "${pid}" ]] && grep -qa 'competition.launch' "/proc/${pid}/cmdline" 2>/dev/null \
+        && echo "${pid}"
+}
+stop_standby() {  # SIGINT its whole process group = Ctrl+C in a nilarm terminal
+    local pid _
+    pid="$(standby_pid)" || { rm -f "${standby_pid_file}"; return 0; }
+    say "대기 중인 Pinky launch 종료 (pid ${pid})"
+    kill -INT -- "-${pid}" 2>/dev/null
+    for _ in $(seq 1 100); do kill -0 "${pid}" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "${pid}" 2>/dev/null && kill -KILL -- "-${pid}" 2>/dev/null
+    rm -f "${standby_pid_file}"
+}
+
+if [[ "$1" == "--warmup" ]]; then  # ksam_nilarm_ready: arm stays still, drive DISABLED
+    shift
     say "노트북 로봇팔 서버 미리 준비 (${target}; 로봇팔은 움직이지 않음)"
     laptop warmup 900
     case $? in
-        0) say "준비 완료: 이제 ksam_nilarm_7th 를 실행하면 바로 시작합니다"; exit 0 ;;
+        0) ;;
         127) fail "노트북 NILARM 작업공간 없음 (~/${NILARM_LAPTOP_REPO:-NILARM})" ;;
         255) fail "노트북 SSH 연결 실패/끊김 (${target}; Wi-Fi/키/노트북 확인)" ;;
         *) fail "노트북 빌드 또는 수확 서버 준비 실패 (위 FAIL 확인)" ;;
     esac
+    stop_standby
+    # The laptop server was just restarted: the ros2 daemon would keep listing
+    # the old one (harvest_servers=2) for minutes. Drop its cached graph.
+    (source "${scripts}/nilarm_env.sh" && ros2 daemon stop) >/dev/null 2>&1
+    pgrep -f 'competition.launch.py' >/dev/null \
+        && fail "nilarm 이 이미 실행 중 -> 그 터미널에서 Ctrl+C 후 다시 실행"
+    say "Pinky launch 미리 시작 (주행 DISABLED, 정지 상태 유지; log ${standby_log})"
+    mkdir -p "${repo}/.nilarm_logs"
+    # set -m: own process group with SIGINT not ignored (a plain `&` job
+    # ignores it), so stop_standby / Ctrl+C reaches every node.
+    set -m
+    NILARM_AUTO_START=0 nohup "${scripts}/nilarm" "$@" >"${standby_log}" 2>&1 </dev/null &
+    pid=$!
+    set +m
+    echo "${pid}" >"${standby_pid_file}"
+    if ! NILARM_REMOTE_HARVEST=0 NILARM_LAUNCH_PID="${pid}" NILARM_ARM=0 "${scripts}/nilarm-start"; then
+        stop_standby
+        fail "Pinky 점검 실패 (위 NOT STARTED 확인, log ${standby_log})"
+    fi
+    say "준비 완료: Pinky 정지 상태로 대기 중. ksam_nilarm_7th 를 실행하면 바로 출발합니다"
+    exit 0
+fi
+
+if pid="$(standby_pid)"; then
+    if (( $# )); then
+        stop_standby  # launch args given: start a fresh launch below
+    else
+        # Ready ran build/server/launch/checks: no SSH, pre-scan first, arm.
+        say "대기 중인 Pinky launch 사용 (pid ${pid}): 점검 후 바로 출발"
+        trap 'kill -INT -- "-${pid}" 2>/dev/null' INT TERM  # Ctrl+C = stop everything
+        NILARM_FAST=1 NILARM_REMOTE_HARVEST=0 NILARM_LAUNCH_PID="${pid}" "${scripts}/nilarm-start" \
+            || fail "출발 점검 실패 (Pinky는 정지 상태로 대기 중; Ctrl+C 없이 다시 실행 가능)"
+        say "비상 정지: 이 터미널에서 Ctrl+C"
+        tail -n 0 -f --pid="${pid}" "${standby_log}"
+        while kill -0 "${pid}" 2>/dev/null; do sleep 0.2; done
+        rm -f "${standby_pid_file}"
+        exit 0
+    fi
 fi
 
 say "노트북 로봇팔 서버 + prescan 준비 (${target}; 코드가 바뀌었으면 빌드/재시작)"

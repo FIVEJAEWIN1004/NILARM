@@ -24,19 +24,27 @@ count_of() {  # $1 = field label, rest = ros2 args; prints the number or 0
 
 not_ready=""
 system_ready() {
-    local drives
-    drives="$(timeout 10 ros2 node list 2>/dev/null | grep -cx '/camera_straight_drive')"
+    # The ros2 CLI costs ~0.9 s each on the Pi: run all checks at once.
+    local d drives harvest
+    d="$(mktemp -d)"
+    { timeout 10 ros2 node list 2>/dev/null | grep -cx '/camera_straight_drive'; } >"${d}/drives" &
+    { timeout 10 ros2 service list 2>/dev/null | grep -cx '/camera_drive/enable'; } >"${d}/enable" &
+    count_of 'Publisher count' topic info /camera/image/compressed >"${d}/camera" &
+    count_of 'Publisher count' topic info /odom >"${d}/odom" &
+    [[ "${NILARM_DRIVE_ONLY:-0}" == "1" ]] \
+        || count_of 'Action servers' action info /harvest >"${d}/harvest" &
+    wait
+    drives="$(cat "${d}/drives")"
     not_ready=""
     [[ "${drives}" == "1" ]] || not_ready+=" drive_nodes=${drives}(need 1)"
-    timeout 10 ros2 service list 2>/dev/null | grep -qx '/camera_drive/enable' \
-        || not_ready+=" no:/camera_drive/enable"
-    (( $(count_of 'Publisher count' topic info /camera/image/compressed) >= 1 )) \
-        || not_ready+=" no:camera_publisher"
-    (( $(count_of 'Publisher count' topic info /odom) >= 1 )) || not_ready+=" no:/odom"
-    [[ "${NILARM_DRIVE_ONLY:-0}" == "1" ]] && { [[ -z "${not_ready}" ]]; return; }
-    local harvest
-    harvest="$(count_of 'Action servers' action info /harvest)"
-    [[ "${harvest}" == "1" ]] || not_ready+=" harvest_servers=${harvest}(need 1)"
+    (( $(cat "${d}/enable") >= 1 )) || not_ready+=" no:/camera_drive/enable"
+    (( $(cat "${d}/camera") >= 1 )) || not_ready+=" no:camera_publisher"
+    (( $(cat "${d}/odom") >= 1 )) || not_ready+=" no:/odom"
+    if [[ "${NILARM_DRIVE_ONLY:-0}" != "1" ]]; then
+        harvest="$(cat "${d}/harvest")"
+        [[ "${harvest}" == "1" ]] || not_ready+=" harvest_servers=${harvest}(need 1)"
+    fi
+    rm -rf "${d}"
     [[ -z "${not_ready}" ]]
 }
 
@@ -48,37 +56,53 @@ if [[ "${NILARM_DRIVE_ONLY:-0}" != "1" && "${NILARM_REMOTE_HARVEST:-1}" == "1" ]
     fi
 fi
 
-echo "nilarm-start: checking system (timeout ${ready_timeout}s, ROS_DOMAIN_ID=${ROS_DOMAIN_ID})"
-deadline=$((SECONDS + ready_timeout))
-until system_ready; do
-    launch_alive || exit 1
-    if (( SECONDS >= deadline )); then
-        echo "NOT STARTED: not ready after ${ready_timeout}s:${not_ready}" >&2
-        echo "Robot stays stopped. Fix the above, then run: nilarm-start" >&2
-        exit 1
-    fi
-    echo "  waiting:${not_ready}"
-    sleep 0.5
-done
-echo "nilarm-start: all ready. Arming when the yellow boundary is seen..."
-
 # Pre-scan: the laptop OMX scans while Pinky drives; it grasps nothing before
-# Pinky's /harvest goal at STATION. Best effort, in parallel with arming: if it
-# fails, /harvest simply scans at STATION as before. NILARM_PRESCAN=0 = off.
-prescan_pid=""
-if [[ "${NILARM_DRIVE_ONLY:-0}" != "1" && "${NILARM_PRESCAN:-1}" == "1" ]]; then
-    (
-        reply="$(timeout 15 ros2 service call /harvest/prescan \
-            std_srvs/srv/Trigger "{}" 2>&1)"
-        detail="$(grep -o "message='[^']*'" <<<"${reply}" || echo 'no response')"
-        if grep -q 'success=True' <<<"${reply}"; then
-            echo "pre-scan: OMX scanning while Pinky drives (${detail})"
-        else
-            echo "pre-scan: not started, /harvest will scan at STATION (${detail})"
-        fi
-    ) &
-    prescan_pid=$!
+# Pinky's /harvest goal at STATION. Asked BEFORE arming, so the arm moves
+# first (the reply comes as the scan starts, ~1 s). Best effort: if it fails or
+# times out, Pinky still departs and /harvest scans at STATION as before.
+# NILARM_PRESCAN=0 = off.
+prescan_wanted() { [[ "${NILARM_DRIVE_ONLY:-0}" != "1" && "${NILARM_PRESCAN:-1}" == "1" ]]; }
+prescan() {
+    local reply detail
+    reply="$(timeout "${NILARM_PRESCAN_TIMEOUT_SEC:-8}" ros2 service call /harvest/prescan \
+        std_srvs/srv/Trigger "{}" 2>&1)"
+    detail="$(grep -o "message='[^']*'" <<<"${reply}" || echo 'no response')"
+    if grep -q 'success=True' <<<"${reply}"; then
+        echo "pre-scan: OMX scanning, now arming Pinky (${detail})"
+        return 0
+    fi
+    echo "pre-scan: not started, /harvest will scan at STATION (${detail})"
+    return 1
+}
+
+# NILARM_FAST=1 (ksam_nilarm_7th on ksam_nilarm_ready's standby launch, which
+# already passed every check): pre-scan at once. Its success proves the one
+# /harvest server answers; the drive node answers the enable call itself and
+# a dead node takes the whole launch down (launch_alive). A failed pre-scan
+# falls back to the full checks below.
+prescanned=""
+if [[ "${NILARM_FAST:-0}" == "1" ]] && prescan_wanted; then
+    prescan && prescanned=1 || prescanned=0
 fi
+
+if [[ "${prescanned}" != "1" ]]; then
+    echo "nilarm-start: checking system (timeout ${ready_timeout}s, ROS_DOMAIN_ID=${ROS_DOMAIN_ID})"
+    deadline=$((SECONDS + ready_timeout))
+    until system_ready; do
+        launch_alive || exit 1
+        if (( SECONDS >= deadline )); then
+            echo "NOT STARTED: not ready after ${ready_timeout}s:${not_ready}" >&2
+            echo "Robot stays stopped. Fix the above, then run: nilarm-start" >&2
+            exit 1
+        fi
+        echo "  waiting:${not_ready}"
+        sleep 0.5
+    done
+fi
+# NILARM_ARM=0 (ksam_nilarm_ready): only verify; the drive stays DISABLED.
+[[ "${NILARM_ARM:-1}" == "1" ]] || { echo "nilarm-start: all ready (not arming)"; exit 0; }
+[[ -z "${prescanned}" ]] && prescan_wanted && prescan
+echo "nilarm-start: all ready. Arming when the yellow boundary is seen..."
 
 last_notice=${SECONDS}
 while launch_alive; do
@@ -87,7 +111,6 @@ while launch_alive; do
     if grep -q 'success=True' <<<"${response}"; then
         echo "STARTED: $(grep -o "message='[^']*'" <<<"${response}")"
         echo "Emergency stop: Ctrl+C in the nilarm terminal."
-        [[ -n "${prescan_pid}" ]] && wait "${prescan_pid}"
         exit 0
     fi
     if (( SECONDS - last_notice >= 5 )); then
