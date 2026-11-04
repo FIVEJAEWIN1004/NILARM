@@ -108,7 +108,9 @@ def run_harvest(
         ):
             return
         in_hand["sent"] = True
-        print("[출발 허가] 마지막 호박 상승 완료. Pinky 출발을 허가합니다.")
+        print("[출발 허가] 마지막 호박 "
+              + ("그리퍼 열림" if v4.DEPARTURE_AT_LAST_RELEASE else "상승 완료")
+              + ". Pinky 출발을 허가합니다.")
         scan.emit_feedback(feedback_callback, in_hand["index"], "departure_ready")
         print("[로봇팔 정리] Pinky 출발 후 마지막 정리 자세를 계속 수행합니다.")
 

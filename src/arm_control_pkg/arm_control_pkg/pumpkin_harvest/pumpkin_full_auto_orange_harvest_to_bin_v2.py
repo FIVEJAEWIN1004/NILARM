@@ -81,6 +81,11 @@ def set_motion_load(arm, load: str) -> None:
         set_load(load)
 
 
+def move_to_prealign(arm, target, duration: float) -> None:
+    """joint1 rotation toward the pumpkin; v4 installs a faster one."""
+    arm.move_joints(target, duration=duration)
+
+
 def move_to_high_approach(arm, target, duration: float) -> None:
     """The move to +80 mm above the pumpkin; v4 installs a faster one."""
     arm.move_joints(target, duration=duration)
@@ -1141,7 +1146,7 @@ def harvest_one_direct(
             )
             high_approach_was_commanded = True
     elif not use_continuous_to_grasp:
-        arm.move_joints(prealign, duration=prealign_duration)
+        move_to_prealign(arm, prealign, prealign_duration)
         next_target_approach_completed()
         if not skip_high_approach:
             move_to_high_approach(arm, joints_stages[0], high_approach_duration)
@@ -1207,6 +1212,22 @@ def harvest_one_direct(
         stall_guard=True,
         wait=True,
     )
+    if scan.grasp_missed(arm):
+        # Shut on nothing: open again, rise back to +80 mm (the descent's path
+        # reversed, still at its speed) and let the caller look again.
+        print(f"[집기 실패] {harvest_index}번: 그리퍼가 완전히 닫혔습니다 "
+              "(호박 없음). 열고 +80mm로 올라갑니다.")
+        arm.gripper(default_gripper_value,
+                    duration=scan.grasp.GRIPPER_OPEN_DURATION_SEC / 4.0,
+                    stall_guard=False, wait=True)
+        arm.move_joints(
+            joints_stages[0],
+            duration=duration_for_target_joint_speed(
+                np.asarray(arm.joints(), dtype=float), joints_stages[0],
+                min_duration=LIFT_STEP_MIN_DURATION_SEC),
+        )
+        set_motion_load(arm, "empty")
+        return scan.GRASP_MISSED
     set_motion_load(arm, "held")
 
     holding = True

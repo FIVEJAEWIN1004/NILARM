@@ -326,6 +326,70 @@ def starts_folded(arm) -> bool:
     return bool(np.max(np.abs(error)) <= FOLDED_START_TOLERANCE_DEG)
 
 
+# Grasp miss: the current-limited close found nothing (the gripper shut to
+# GRASP_MISS_MAX_OPENING or less; holding a pumpkin it stops near 0.16).
+# harvest_one then opens, rises to +80 mm and returns GRASP_MISSED; the arm
+# re-scans the side that saw it (plus or minus views) and retries it once
+# when a ripe pumpkin is still within GRASP_RETRY_MATCH_DISTANCE_M of it.
+GRASP_RETRY_ON_MISS = True
+GRASP_MISS_MAX_OPENING = 0.06
+GRASP_RETRY_MATCH_DISTANCE_M = 0.05
+GRASP_MISSED = object()  # harvest_one result: nothing in the gripper
+
+
+def grasp_missed(arm) -> bool:
+    if not GRASP_RETRY_ON_MISS:
+        return False
+    try:
+        opening = normalized_gripper_value(arm)
+    except Exception as error:  # cannot tell: carry on as holding (as before)
+        print(f"[집기 확인 생략] 그리퍼 위치를 읽지 못했습니다: {error}")
+        return False
+    return opening <= GRASP_MISS_MAX_OPENING
+
+
+def rescan_offsets(seen_deg):
+    """The scan views on the side that saw the pumpkin (plus: 70/100/130,
+    minus: -140/-110/-80/-50), from the end nearer to seen_deg."""
+    side = [a for a in SCAN_OFFSETS_DEG if (a > 0) == (seen_deg > 0)]
+    if abs(side[-1] - seen_deg) < abs(side[0] - seen_deg):
+        side.reverse()
+    return side
+
+
+def nearest_ripe_cluster(clusters, x, y, max_distance_m):
+    """The ripe (ORANGE) cluster nearest (x, y) within max_distance_m."""
+    best, best_distance = None, float(max_distance_m)
+    for cluster in clusters:
+        if cluster.label() != "ORANGE" or cluster.best_orange() is None:
+            continue
+        distance = math.hypot(cluster.x - x, cluster.y - y)
+        if distance <= best_distance:
+            best, best_distance = cluster, distance
+    return best
+
+
+# The gripper prep runs in the driver's background thread, which swallows a
+# bus error (a missed status packet once left it at 0.104, so every release
+# "opened" to nearly closed). Off GRIPPER_READY by more than this: retry it
+# in this thread; still off: remember GRIPPER_READY, never the failed width.
+GRIPPER_READY_TOLERANCE = 0.05
+
+
+def checked_ready_gripper_value(arm) -> float:
+    value = normalized_gripper_value(arm)
+    target = float(omx_robot.GRIPPER_READY)
+    if abs(value - target) <= GRIPPER_READY_TOLERANCE:
+        return value
+    print(f"[그리퍼] 준비 폭 {value:.3f} (목표 {target:.3f}): 다시 엽니다")
+    arm.gripper(target, duration=INITIAL_GRIPPER_DURATION_SEC, wait=True)
+    value = normalized_gripper_value(arm)
+    if abs(value - target) <= GRIPPER_READY_TOLERANCE:
+        return value
+    print(f"[그리퍼] 다시 열어도 {value:.3f}: 기본 폭은 목표 {target:.3f}로 둡니다")
+    return target
+
+
 def initialize_arm_for_scan(arm, camera_joints, first_view_joints=None) -> float:
     """Prepare the gripper and arm for the competition scan.
 
@@ -351,7 +415,7 @@ def initialize_arm_for_scan(arm, camera_joints, first_view_joints=None) -> float
         arm.move_joints(omx_robot.READY, duration=INITIAL_READY_DURATION_SEC)
     while arm.gripper_busy():
         time.sleep(0.01)
-    default_gripper_value = normalized_gripper_value(arm)
+    default_gripper_value = checked_ready_gripper_value(arm)
     if DIRECT_READY_TO_FIRST_VIEW:
         return default_gripper_value
     arm.move_joints(
@@ -872,6 +936,49 @@ def main(
             print(f"자동 집기 시작까지 {remaining}초")
             time.sleep(1.0)
 
+        def look_again(cluster):
+            """Re-scan the side (plus or minus views) that saw `cluster`: the
+            ripe cluster still there (new position), or None. Ends folded at
+            the last view of that side."""
+            seen = float(cluster.best_orange().commanded_offset_deg)
+            views = [(angle, scan_view_joints(camera_joints, base_joint1_deg, angle))
+                     for angle in rescan_offsets(seen)]
+            views = [(angle, view) for angle, view in views if view is not None]
+            if not views:
+                return None
+            print("[재스캔] " + ", ".join(f"{a:+d}" for a, _v in views)
+                  + "도에서 다시 찾습니다.")
+            found = []
+            previous = None
+            look_cap = None
+            try:
+                for angle, view in views:
+                    raise_if_cancelled(cancel_callback)
+                    move_to_scan_view(arm, view, angle,
+                                      angle if previous is None else angle - previous)
+                    previous = angle
+                    if look_cap is None:  # opens during the first move's settle
+                        look_cap = base.open_camera()
+                    wait_for_scan_settle(arm, view, base.SETTLE_TIME_SEC, cancel_callback)
+                    measured = np.asarray(arm.joints(), dtype=float)
+                    tracks, look_cap = observe_angle(
+                        model, look_cap, calibration, angle_residuals, float(angle),
+                        float(np.degrees(measured[0])) - base_joint1_deg)
+                    for track in tracks:
+                        add_global_track(found, track)
+            finally:
+                if look_cap is not None:
+                    look_cap.release()
+                cv2.destroyAllWindows()
+            match = nearest_ripe_cluster(
+                found, cluster.x, cluster.y, GRASP_RETRY_MATCH_DISTANCE_M)
+            if match is None:
+                print("[재스캔] 같은 자리에서 익은 호박을 찾지 못했습니다.")
+            else:
+                print(f"[재스캔] 다시 찾음: XY=({match.x:+.4f}, {match.y:+.4f}) m "
+                      f"(처음 {cluster.x:+.4f}, {cluster.y:+.4f})")
+            return match
+
         harvest_total = (
             target_count if target_count is not None else len(ripe_clusters))
         for cluster in ripe_clusters:
@@ -890,6 +997,30 @@ def main(
                 harvest_index,
                 harvest_total,
             )
+            if harvested is GRASP_MISSED:
+                # Missed (gripper shut on nothing; arm open at +80 mm): look
+                # again and retry that pumpkin once.
+                raise_if_cancelled(cancel_callback)
+                retry = look_again(cluster)
+                harvested = False
+                if retry is not None:
+                    raise_if_cancelled(cancel_callback)
+                    harvested = harvest_one(
+                        arm,
+                        calibration,
+                        retry,
+                        default_gripper_value,
+                        harvest_index,
+                        harvest_total,
+                    )
+                if harvested is GRASP_MISSED:
+                    print(f"[집기 실패] {harvest_index}번 호박을 다시 놓쳤습니다. 건너뜁니다.")
+                    angle = rescan_offsets(
+                        float(cluster.best_orange().commanded_offset_deg))[-1]
+                    fold_view = scan_view_joints(camera_joints, base_joint1_deg, angle)
+                    if fold_view is not None:  # from +80 mm back to a folded view
+                        move_to_scan_view(arm, fold_view, angle, angle)
+                    harvested = False
             # harvest_one returns only after staying at, or returning to, the
             # calibrated central folded pose. Exceptions keep this flag false.
             safe_to_park = True

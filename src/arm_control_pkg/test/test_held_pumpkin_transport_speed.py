@@ -261,8 +261,8 @@ def test_bin_rotation_is_independent_of_safe_approach_rotation(monkeypatch):
 
 
 def test_deposit_with_taught_bin_poses(monkeypatch):
-    assert speed.BIN_RELEASE_GRIPPER_SPEEDUP == pytest.approx(12.0)
-    assert speed.BIN_RELEASE_GRIPPER_DURATION_SEC == pytest.approx(0.25)
+    assert speed.BIN_RELEASE_GRIPPER_SPEEDUP == pytest.approx(15.84)
+    assert speed.BIN_RELEASE_GRIPPER_DURATION_SEC == pytest.approx(3.0 / 15.84)
     assert speed.BIN_GRIPPER_RESTORE_EXTRA_SPEEDUP == pytest.approx(2.0)
     monkeypatch.setattr(speed, "DIRECT_NEXT_TARGET_FROM_BIN_HOVER", False)
     monkeypatch.setattr(transport, "DROP_RAISE_M", 0.0)
@@ -351,7 +351,7 @@ def test_direct_next_target_returns_at_bin_hover(monkeypatch):
     assert len(arm.moves) == 3
     np.testing.assert_array_equal(arm.moves[-1][0], hover)
     assert all(not np.array_equal(target, folded) for target, _d in arm.moves)
-    assert sleeps == pytest.approx([0.7, 0.3])  # release wait, rise settle
+    assert sleeps == pytest.approx([0.7])  # release wait; no settle: next pumpkin
     assert speed._direct_hover_pending
 
 

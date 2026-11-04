@@ -52,9 +52,11 @@ def install_poses(monkeypatch):
     monkeypatch.setattr(deposit.time, "sleep", lambda _seconds: None)
 
 
-def test_last_pumpkin_gate_is_after_hover_rise_before_arm_cleanup(monkeypatch):
+@pytest.mark.parametrize("at_release", [True, False])
+def test_last_pumpkin_gate_position(monkeypatch, at_release):
     events = []
     install_poses(monkeypatch)
+    monkeypatch.setattr(deposit, "DEPARTURE_AT_LAST_RELEASE", at_release)
     monkeypatch.setattr(
         deposit,
         "departure_signal_gate",
@@ -71,8 +73,12 @@ def test_last_pumpkin_gate_is_after_hover_rise_before_arm_cleanup(monkeypatch):
     )
 
     names = [event[0] for event in events]
-    assert names[:5] == ["move", "move", "open", "move", "departure_gate"]
+    if at_release:  # right after the gripper opened, before the rise
+        assert names[:5] == ["move", "move", "open", "departure_gate", "move"]
+    else:           # after the open-gripper rise to bin hover
+        assert names[:5] == ["move", "move", "open", "move", "departure_gate"]
     assert names[5] == "restore_gripper"
+    assert names.count("departure_gate") == 1
 
 
 def test_non_last_pumpkin_does_not_wait_for_departure(monkeypatch):
@@ -311,24 +317,21 @@ def departures(events):
             and e[2] == "departure_ready"]
 
 
-def test_departure_ready_once_after_last_rise_and_settle(monkeypatch):
+def test_departure_ready_once_right_at_the_last_release(monkeypatch):
     events, result = run_recorded(monkeypatch)
     assert result.harvested_count == 4
     (at,) = departures(events)  # exactly once, for the 4-pumpkin run
     assert events[at] == ("fb", 4, "departure_ready")
-    # ⑱ release, 0.7 s drop wait, ⑲ open-gripper rise, 0.3 s settle, then ㉔.
-    assert [e[0] for e in events[at - 4:at]] == ["open", "sleep", "move", "sleep"]
-    # 0.7 s fruit-release wait, then the open-gripper rise and its 0.3 s
-    # waypoint settle: departure_ready is sent right at bin hover.
-    assert events[at - 3][1] == deposit.BIN_SETTLE_SEC
-    assert events[at - 1][1] == deposit.BIN_WAYPOINT_SETTLE_SEC
+    # ⑱ the last release, then ㉔ at once (DEPARTURE_AT_LAST_RELEASE)
+    assert events[at - 1][0] == "open"
     # Pumpkins 1-3 were all released before, without any departure_ready.
     assert [e[0] for e in events[:at]].count("open") == 4
-    # ㉑ gripper restore/fold and direct ㉒ park still run after; result
-    # feedback remains between the completed arm stages and PARK cleanup.
+    # Then the 0.7 s drop wait, ⑲ rise + 0.3 s settle, ㉑ gripper restore and
+    # direct ㉒ park while Pinky drives; result feedback before PARK.
     after = [e[0] for e in events[at + 1:]]
-    # DIRECT_LAST_HOVER_TO_PARK: straight from hover to park, no fold move.
-    assert after == ["restore_gripper", "fb", "fb", "park"]
+    assert after == ["sleep", "move", "sleep", "restore_gripper", "fb", "fb", "park"]
+    assert events[at + 1][1] == deposit.BIN_SETTLE_SEC
+    assert events[at + 3][1] == deposit.BIN_WAYPOINT_SETTLE_SEC
     assert ("fb", 4, "completed") in events[at + 1:]
     assert events.index(("fb", 4, "placing")) > at  # counted after ⑲
 
@@ -367,8 +370,13 @@ def test_missed_pumpkin_never_signals_departure(monkeypatch):
     assert feedback[-1] == (3, "failed")
 
 
-@pytest.mark.parametrize("fail_at", ["release", "rise", "settle"])
-def test_failure_before_departure_point_never_signals(monkeypatch, fail_at):
+@pytest.mark.parametrize(("fail_at", "at_release"), [
+    ("release", True), ("release", False),
+    ("rise", False), ("settle", False),   # old point: after the rise + settle
+    ("rise", True), ("settle", True),     # already departed at the release
+])
+def test_departure_signal_around_failures(monkeypatch, fail_at, at_release):
+    monkeypatch.setattr(deposit, "DEPARTURE_AT_LAST_RELEASE", at_release)
     original_gripper = FakeOmx.gripper
     original_move = FakeOmx.move_joints
     hits = {"open": 0}
@@ -399,7 +407,9 @@ def test_failure_before_departure_point_never_signals(monkeypatch, fail_at):
     events, result = run_recorded(monkeypatch)
     assert isinstance(result, scan.HarvestExecutionError)
     assert result.harvested_count == 3
-    assert departures(events) == []
+    # a failed release never lets Pinky go; after it, only the release point did
+    departed = at_release and fail_at != "release"
+    assert len(departures(events)) == (1 if departed else 0)
     assert ("fb", 3, "failed") in events
 
 
@@ -560,3 +570,53 @@ def test_load_phases_wrap_descent_held_and_release(monkeypatch):
         release = kinds.index("open", close)
         assert "empty" not in kinds[close + 1:release]
         assert kinds[release + 1] == "empty"
+
+
+# --- grasp miss: look again from the view that saw it, retry once -----------
+
+def run_with_misses(monkeypatch, misses, find_again=True):
+    """misses: the close calls (1-based) that shut on nothing."""
+    closes = {"n": 0}
+
+    def missed(_arm):
+        closes["n"] += 1
+        return closes["n"] in misses
+
+    monkeypatch.setattr(scan, "grasp_missed", missed)
+    looks = []
+    real_nearest = scan.nearest_ripe_cluster
+
+    def nearest(clusters, x, y, distance):
+        looks.append((x, y))
+        return real_nearest(clusters, x, y, distance) if find_again else None
+
+    monkeypatch.setattr(scan, "nearest_ripe_cluster", nearest)
+    events, result = run_recorded(monkeypatch)
+    return events, result, closes["n"], looks
+
+
+def test_missed_grasp_looks_again_and_the_retry_harvests_it(monkeypatch):
+    events, result, closes, looks = run_with_misses(monkeypatch, {2})
+    assert result.harvested_count == 4 and result.attempted_count == 4
+    assert closes == 5 and len(looks) == 1   # pumpkin 2: miss, look, grasp again
+    assert [e[0] for e in events].count("open") == 4  # 4 releases into the bin
+    assert ("fb", 4, "completed") in events
+
+
+def test_second_miss_skips_that_pumpkin(monkeypatch):
+    events, result, closes, looks = run_with_misses(monkeypatch, {2, 3})
+    assert result.harvested_count == 3 and result.attempted_count == 4
+    assert closes == 5 and len(looks) == 1   # retried once only
+    assert [e[0] for e in events].count("open") == 3  # nothing released for it
+    assert ("fb", 3, "failed") in events
+
+
+def test_missed_pumpkin_not_found_again_is_skipped(monkeypatch):
+    events, result, closes, looks = run_with_misses(monkeypatch, {2}, find_again=False)
+    assert result.harvested_count == 3 and closes == 4 and len(looks) == 1
+    assert ("fb", 3, "failed") in events
+
+
+def test_miss_threshold_between_closed_and_holding():
+    # empty close reaches ~0.0; holding a pumpkin it stops near 0.16
+    assert 0.0 < scan.GRASP_MISS_MAX_OPENING < 0.16

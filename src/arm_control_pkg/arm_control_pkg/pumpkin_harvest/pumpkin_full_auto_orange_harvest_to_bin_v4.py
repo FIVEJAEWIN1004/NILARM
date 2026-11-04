@@ -49,8 +49,10 @@ SCAN_ROTATION_DURATION_FACTOR = (
 # Then 1.5x again in speed (130 / 174 deg/s) at the same 450 deg/s^2: the
 # 30 deg steps are acceleration-bound (0.54 -> 0.52 s), the crossing
 # 1.30 -> 1.08 s, FOLDED -> -140 view 1.85 -> 1.39 s.
-SCAN_TRAPEZOID_SPEED_DPS = 130.0
-SCAN_CROSSING_SPEED_DPS = 174.0
+# x1.2 x1.1 again for every scan move but the crossing (130 -> 171.6 deg/s;
+# the 30 deg steps stay acceleration-bound).
+SCAN_TRAPEZOID_SPEED_DPS = 171.6
+SCAN_CROSSING_SPEED_DPS = 174.0   # -50 -> +70: unchanged
 SCAN_TRAPEZOID_ACCEL_DPS2 = 450.0
 SCAN_PROFILE_HEADROOM = 0.95
 PROFILE_VELOCITY_UNIT_DPS = 1.374      # 0.229 rpm
@@ -70,8 +72,9 @@ MIN_ROTATION_DURATION_SEC = 2.0
 # Units: velocity 1.374 deg/s, acceleration 21.46 deg/s^2.
 MOTION_LOADS = {
     # load: (speedup, Profile Velocity, Profile Acceleration)
-    "empty": (2.25, 68, 23),      # 93.4 deg/s, 494 deg/s^2
-    "held": (2.25, 68, 23),
+    # 2.25 x 1.2 x 1.1 = 2.97: 90 = 123.7 deg/s (82 = 112.7 for 2.7), 494 deg/s^2
+    "empty": (2.97, 90, 23),
+    "held": (2.97, 90, 23),
     "descent": (1.0, 30, 10),
 }
 
@@ -105,7 +108,7 @@ BIN_DROP_SETTLE_SEC = 0.0
 # The gripper servo's profile (30 / 10: 41 deg/s, 215 deg/s^2) could not
 # follow even 0.75 s, so it is off (0 = no limit) for the release only and
 # restored after; the gripper's current limit still bounds its force.
-BIN_RELEASE_GRIPPER_SPEEDUP = 12.0  # 0.25 s (8.0 = 0.375 s)
+BIN_RELEASE_GRIPPER_SPEEDUP = 15.84  # 0.189 s (14.4 = 0.208 s, 12.0 = 0.25 s)
 BIN_RELEASE_GRIPPER_DURATION_SEC = (
     scan.grasp.GRIPPER_OPEN_DURATION_SEC / BIN_RELEASE_GRIPPER_SPEEDUP
 )
@@ -116,6 +119,11 @@ DIRECT_NEXT_TARGET_FROM_BIN_HOVER = True
 # name/meaning on Pinky (pinky_camera_drive.camera_straight_drive). False =
 # Pinky departs on the final /harvest result as before.
 ENABLE_PINKY_DEPARTURE_AFTER_LAST_RISE = True
+# By request: send that departure_ready as soon as the LAST pumpkin's gripper
+# has opened (before the 0.7 s drop wait and the rise). The gripper is then
+# still ~11 cm down in the Pinky bin (drop pose 111.9 mm below bin hover):
+# if Pinky's bin hits the arm, set False = after the rise + settle again.
+DEPARTURE_AT_LAST_RELEASE = True
 DIRECT_HOVER_BYPASS_APPROACH_DELTA_GUARD = True
 
 # Pure pre-planning is enabled; feedback/collision-dependent experiments stay
@@ -133,9 +141,11 @@ ENABLE_SKIP_HIGH_APPROACH = True
 # Every pumpkin: stop at +80 mm above it (that travel is fast; only the
 # descent from +80 mm stays 1x), the first one like the rest.
 SPLIT_HOVER_TRAVEL_FROM_DESCENT = True
-# That move to +80 mm is a trapezoid at the load phase's servo profile, not
-# the quintic (which peaks at 1.875x its average): the same joint-space path,
-# ~76 deg in ~1.4 s instead of ~2.3 s. The descent from +80 mm is unchanged.
+# The moves to the next pumpkin (the joint1 rotation, +80 mm above it) and
+# the open-gripper rise back to bin hover are trapezoids at the load phase's
+# servo profile, not quintics (which peak at 1.875x their average): the same
+# joint-space paths, ~1.5x shorter (76 deg: 1.05 s; 100 deg rotation: ~1.3 s
+# instead of ~2.0 s). The descent from +80 mm is unchanged.
 HIGH_APPROACH_TRAPEZOID = True
 HIGH_APPROACH_ACCEL_DPS2 = 450.0
 ENABLE_CONTINUOUS_HELD_TRANSPORT = False
@@ -601,10 +611,11 @@ def move_to_scan_view(arm, view_joints, commanded_deg, delta_deg) -> None:
             arm.set_profile(velocity, acceleration, joints="joint1")
 
 
-def move_to_high_approach(arm, target, duration: float) -> None:
-    """+80 mm above the pumpkin: a trapezoid at 95 % of the load phase's
-    servo profile (HIGH_APPROACH_TRAPEZOID), else v2's quintic."""
-    if not HIGH_APPROACH_TRAPEZOID:
+def move_on_profile(arm, target, duration: float, label: str) -> None:
+    """A trapezoid at 95 % of the load phase's servo profile instead of the
+    quintic (which peaks at 1.875x its average): the same joint-space path.
+    An arm without a load phase (no known profile) keeps the quintic."""
+    if not HIGH_APPROACH_TRAPEZOID or MOTION_LOADS.get(getattr(arm, "load", None)) is None:
         arm.move_joints(target, duration=duration)
         return
     velocity, acceleration = active_profile(arm)
@@ -615,11 +626,21 @@ def move_to_high_approach(arm, target, duration: float) -> None:
         np.asarray(target, dtype=float) - np.asarray(arm.joints(), dtype=float)))))
     peak = min(speed_dps, math.sqrt(lead * accel_dps2))  # triangle if short
     seconds = lead / peak + peak / accel_dps2 if lead > 0 else 0.0
-    print(f"[상공 이동] +80mm까지 사다리꼴 이동: 최대 관절 변화 {lead:.1f}도, "
+    print(f"[{label}] 사다리꼴 이동: 최대 관절 변화 {lead:.1f}도, "
           f"약 {seconds:.2f}초 (기존 quintic {duration:.2f}초)")
     joint_trajectory.move_joints_trapezoid(
         arm, target, speed_dps, accel_dps2,
         max_speed_dps=speed_dps, max_accel_dps2=accel_dps2)
+
+
+def move_to_high_approach(arm, target, duration: float) -> None:
+    """+80 mm above the pumpkin (HIGH_APPROACH_TRAPEZOID)."""
+    move_on_profile(arm, target, duration, "상공 이동")
+
+
+def move_to_prealign(arm, target, duration: float) -> None:
+    """joint1 rotation toward the pumpkin (HIGH_APPROACH_TRAPEZOID)."""
+    move_on_profile(arm, target, duration, "방향 회전")
 
 
 class LoadAwareOmxFollower(scan.OmxFollower):
@@ -717,6 +738,7 @@ def configure_selective_speed() -> None:
     v2.direct_final_approach_enabled = should_use_direct_final_approach
     v2.skip_high_approach_enabled = should_skip_high_approach
     v2.move_to_high_approach = move_to_high_approach
+    v2.move_to_prealign = move_to_prealign
     v2.continuous_approach_to_grasp_enabled = (
         should_use_continuous_approach_to_grasp
     )
@@ -846,25 +868,33 @@ def deposit_open_then_rise(
 
     print("[적재] 그리퍼를 열어 주황 호박을 놓습니다.")
     release_gripper(arm, default_gripper_value)
+    if is_last and DEPARTURE_AT_LAST_RELEASE:
+        departure_signal_gate()  # Pinky departs now (see the flag)
     # This wait is for fruit release, not joint settling; keep it fixed.
     time.sleep(BIN_SETTLE_SEC)
     v2.set_motion_load(arm, "empty")  # released: the empty-arm speed again
 
     # Keep the gripper open until it has cleared the robot/bin obstacles.
     print("[적재] 열린 그리퍼 그대로 적재함 상공 자세로 먼저 복귀합니다.")
-    arm.move_joints(
+    move_on_profile(
+        arm,
         v2._BIN_HOVER_JOINTS,
-        duration=v2.duration_for_target_joint_speed(
+        v2.duration_for_target_joint_speed(
             v2._BIN_DROP_JOINTS,
             v2._BIN_HOVER_JOINTS,
             min_duration=OPEN_GRIPPER_RISE_MIN_DURATION_SEC,
         ),
+        "적재함 상공 복귀",
     )
-    settle_after_arm_move(
-        arm, v2._BIN_HOVER_JOINTS, BIN_WAYPOINT_SETTLE_SEC
-    )
+    direct_next = not is_last and DIRECT_NEXT_TARGET_FROM_BIN_HOVER
+    # Straight on to the next pumpkin: its rotation starts from rest anyway,
+    # so no settle here. The last pumpkin keeps it (departure_ready follows).
+    if not direct_next:
+        settle_after_arm_move(
+            arm, v2._BIN_HOVER_JOINTS, BIN_WAYPOINT_SETTLE_SEC
+        )
 
-    if not is_last and DIRECT_NEXT_TARGET_FROM_BIN_HOVER:
+    if direct_next:
         global _direct_hover_pending
         _direct_hover_pending = True
         print(
@@ -873,7 +903,7 @@ def deposit_open_then_rise(
         )
         return
 
-    if is_last:
+    if is_last and not DEPARTURE_AT_LAST_RELEASE:
         # Reached only after ⑱ release, ⑲ open-gripper rise and its settle all
         # returned normally; any failure raised above and skips this.
         departure_signal_gate()
