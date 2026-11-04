@@ -18,6 +18,18 @@ from omx_f import stream
 # 10 x 214.577 rev/min^2 (omx_f.config), in deg/s and deg/s^2.
 MAX_JOINT_SPEED_DPS = 41.2
 MAX_JOINT_ACCEL_DPS2 = 215.0
+DEFAULT_JOINT_SPEED_DPS = MAX_JOINT_SPEED_DPS
+DEFAULT_JOINT_ACCEL_DPS2 = MAX_JOINT_ACCEL_DPS2
+
+
+def set_speedup(speedup: float) -> None:
+    """Load phase (v4 LoadAwareOmxFollower): moves run `speedup` times faster
+    on a servo profile raised to match, so plan checks scale the same way:
+    speed x speedup, acceleration x speedup^2."""
+    global MAX_JOINT_SPEED_DPS, MAX_JOINT_ACCEL_DPS2
+    margin = 1.0 + 1e-6  # durations computed at exactly the default limits
+    MAX_JOINT_SPEED_DPS = DEFAULT_JOINT_SPEED_DPS * speedup * margin
+    MAX_JOINT_ACCEL_DPS2 = DEFAULT_JOINT_ACCEL_DPS2 * speedup ** 2 * margin
 _CHECK_SAMPLES = 400
 _VIA_SCALES = (1.0, 0.5, 0.25, 0.125, 0.0)
 
@@ -137,10 +149,18 @@ def trapezoid_path(q0, q1, speed_dps, accel_dps2, hz):
         yield q0 + (q1 - q0) * (s / distance)
 
 
-def move_joints_trapezoid(arm, target, speed_dps, accel_dps2) -> int:
-    """One rest-to-rest trapezoid move within the servo profile limits."""
-    if not (0.0 < speed_dps <= MAX_JOINT_SPEED_DPS
-            and 0.0 < accel_dps2 <= MAX_JOINT_ACCEL_DPS2):
+def move_joints_trapezoid(arm, target, speed_dps, accel_dps2,
+                          max_speed_dps=MAX_JOINT_SPEED_DPS,
+                          max_accel_dps2=None) -> int:
+    """One rest-to-rest trapezoid move within the servo profile limits.
+
+    max_speed_dps / max_accel_dps2: the caller raised the servo profile for
+    this move (default: the module limits).
+    """
+    if max_accel_dps2 is None:
+        max_accel_dps2 = MAX_JOINT_ACCEL_DPS2
+    if not (0.0 < speed_dps <= max_speed_dps
+            and 0.0 < accel_dps2 <= max_accel_dps2):
         raise ValueError("사다리꼴 속도·가속도가 서보 한계를 넘습니다.")
     current = np.asarray(arm.joints(), dtype=float)
     target = arm.check_limits(target, current)
@@ -164,11 +184,13 @@ def move_joints_continuous(arm, segments, via_speed_caps_dps) -> int:
     for target, _duration in segments:
         previous = arm.check_limits(target, previous)
         targets.append(previous)
+    # Load-phase speedup (v4 LoadAwareOmxFollower), like its move_joints.
+    speedup = float(getattr(arm, "time_scale", 1.0))
     durations, _velocities, coeffs = plan(
         current,
         targets,
-        [duration for _target, duration in segments],
-        via_speed_caps_dps,
+        [duration / speedup for _target, duration in segments],
+        [cap * speedup for cap in via_speed_caps_dps],
         arm.hz,
     )
     return stream(sample_path(targets, durations, coeffs, arm.hz), arm._write, arm.hz)

@@ -231,9 +231,21 @@ class HarvestActionServer(Node):
         return super().destroy_node()
 
 
+def _preload_harvest_stack():
+    # The import (torch/ultralytics, ~1 s+) stays out of the server start and
+    # READY, but is done before the first pre-scan: Python's import lock makes
+    # a pre-scan arriving meanwhile simply wait for it. Failure: the pre-scan
+    # imports (and reports) it again.
+    try:
+        from . import pumpkin_full_auto_orange_harvest_to_bin_v5  # noqa: F401
+    except Exception:
+        pass
+
+
 def main(args=None):
     rclpy.init(args=args)
     node = HarvestActionServer()
+    threading.Thread(target=_preload_harvest_stack, daemon=True).start()
     executor = MultiThreadedExecutor(num_threads=2)
     executor.add_node(node)
     try:

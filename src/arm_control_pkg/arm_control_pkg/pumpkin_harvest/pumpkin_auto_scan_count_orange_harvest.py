@@ -89,7 +89,7 @@ def should_end_scan_early(
     return False
 
 
-SCAN_FRAME_COUNT = 8
+SCAN_FRAME_COUNT = 5  # MIN_VIEW_HITS of them must agree
 SCAN_FLUSH_FRAMES = 4
 CAMERA_REOPEN_ATTEMPTS = 5
 CAMERA_REOPEN_DELAY_SEC = 1.0
@@ -300,22 +300,60 @@ def warm_up_detector(model) -> None:
         print(f"[YOLO 예열 생략] {error}")
 
 
-def initialize_arm_for_scan(arm, camera_joints) -> float:
+# READY -> first scan view in one move: no stop at the central camera pose.
+# The camera pose and its settle only run when this is False.
+DIRECT_READY_TO_FIRST_VIEW = True
+# Starting parked (FOLDED, within the tolerance on every joint): skip READY
+# too and go straight to the first scan view (both are folded poses). Any
+# other start pose still passes READY first.
+DIRECT_FOLDED_TO_FIRST_VIEW = True
+FOLDED_START_TOLERANCE_DEG = 5.0
+
+
+def scan_view_joints(camera_joints, base_joint1_deg, commanded_deg):
+    """The scan view at commanded_deg, or None outside the joint1 safe range."""
+    target_joint1_deg = base_joint1_deg + commanded_deg
+    if abs(target_joint1_deg) > multi.JOINT1_SAFE_LIMIT_DEG:
+        return None
+    view_joints = np.array(camera_joints, dtype=float)
+    view_joints[0] = np.radians(target_joint1_deg)
+    return view_joints
+
+
+def starts_folded(arm) -> bool:
+    error = np.degrees(np.asarray(arm.joints(), dtype=float)
+                       - np.asarray(omx_robot.FOLDED, dtype=float))
+    return bool(np.max(np.abs(error)) <= FOLDED_START_TOLERANCE_DEG)
+
+
+def initialize_arm_for_scan(arm, camera_joints, first_view_joints=None) -> float:
     """Prepare the gripper and arm for the competition scan.
 
     The gripper (1.5 s) runs in the driver's background thread during the
     READY move (2.3 s; the bus is locked per transfer), then is awaited before
-    its width is remembered.
+    its width is remembered. With DIRECT_READY_TO_FIRST_VIEW the arm stays at
+    READY: the first scan move goes straight to its view. With
+    DIRECT_FOLDED_TO_FIRST_VIEW and a FOLDED start, the arm moves straight to
+    first_view_joints instead (the gripper runs during that move).
     """
     arm.gripper(
         omx_robot.GRIPPER_READY,
         duration=INITIAL_GRIPPER_DURATION_SEC,
         wait=False,
     )
-    arm.move_joints(omx_robot.READY, duration=INITIAL_READY_DURATION_SEC)
+    direct = (DIRECT_READY_TO_FIRST_VIEW and DIRECT_FOLDED_TO_FIRST_VIEW
+              and first_view_joints is not None and starts_folded(arm))
+    if direct:
+        print("접힘 자세에서 첫 스캔 각도로 바로 이동합니다 (READY 생략).")
+        move_to_scan_view(arm, first_view_joints,
+                          SCAN_OFFSETS_DEG[0], SCAN_OFFSETS_DEG[0])
+    else:
+        arm.move_joints(omx_robot.READY, duration=INITIAL_READY_DURATION_SEC)
     while arm.gripper_busy():
         time.sleep(0.01)
     default_gripper_value = normalized_gripper_value(arm)
+    if DIRECT_READY_TO_FIRST_VIEW:
+        return default_gripper_value
     arm.move_joints(
         camera_joints,
         duration=INITIAL_CAMERA_MOVE_DURATION_SEC,
@@ -669,6 +707,8 @@ def main(
 
     arm = None
     cap = None
+    camera_opener = None
+    camera_box: dict = {}
     calibration = None
     safe_to_park = False
     current_scan_offset = 0.0
@@ -698,8 +738,18 @@ def main(
         model = YOLO(str(model_path))
         base.validate_model(model)
         timer.lap("보정 파일·YOLO 모델 로드")
-        cap = base.open_camera()
-        timer.lap("팔 카메라 열기")
+
+        # The arm camera (~1.2 s) opens while the OMX connects and moves to
+        # the camera pose: its first frame is needed only at the first view.
+        def open_camera_async():
+            try:
+                camera_box["cap"] = base.open_camera()
+            except BaseException as error:  # re-raised before the first view
+                camera_box["error"] = error
+
+        camera_opener = threading.Thread(
+            target=open_camera_async, name="arm_camera_open", daemon=True)
+        camera_opener.start()
         # The first inference runs while the arm initializes, not at -140 deg.
         detector_warmup = threading.Thread(
             target=warm_up_detector, args=(model,), daemon=True)
@@ -713,10 +763,18 @@ def main(
         timer.lap("OMX 연결")
         camera_joints = calibration["camera_joints"]
         base_joint1_deg = float(np.degrees(camera_joints[0]))
-        default_gripper_value = initialize_arm_for_scan(arm, camera_joints)
+        default_gripper_value = initialize_arm_for_scan(
+            arm, camera_joints,
+            scan_view_joints(camera_joints, base_joint1_deg, SCAN_OFFSETS_DEG[0]))
         print(f"시작 시 기본 그리퍼 폭 저장: {default_gripper_value:.3f}")
-        timer.lap("준비 동작 (그리퍼→READY→카메라 자세)")
+        timer.lap("준비 동작 (그리퍼 + 접힘→첫 각도 또는 READY)")
         safe_to_park = True
+        camera_opener.join()
+        camera_opener = None
+        if "error" in camera_box:
+            raise camera_box["error"]
+        cap = camera_box.pop("cap")
+        timer.lap("팔 카메라 열기 대기")
 
         detector_warmup.join()
         timer.lap("YOLO 워밍업 대기")
@@ -724,16 +782,20 @@ def main(
         emit_feedback(feedback_callback, successes, "scanning")
         for commanded in SCAN_OFFSETS_DEG:
             raise_if_cancelled(cancel_callback)
-            target_joint1_deg = base_joint1_deg + commanded
-            if abs(target_joint1_deg) > multi.JOINT1_SAFE_LIMIT_DEG:
+            view_joints = scan_view_joints(camera_joints, base_joint1_deg, commanded)
+            if view_joints is None:
                 print(f"[스캔 건너뜀] {commanded:+d}도: joint1 안전 범위 밖")
                 continue
-            view_joints = camera_joints.copy()
-            view_joints[0] = np.radians(target_joint1_deg)
             delta = commanded - current_scan_offset
             print(f"\n[자동 스캔] offset {commanded:+d}도로 이동")
             safe_to_park = False
-            move_to_scan_view(arm, view_joints, commanded, delta)
+            # The direct FOLDED start already ends at the first view. 3 deg:
+            # joint3 sags ~2.3 deg at every view; views are >= 30 deg apart.
+            already_there = np.allclose(
+                np.asarray(arm.joints(), dtype=float), view_joints,
+                atol=np.radians(3.0))
+            if not already_there:
+                move_to_scan_view(arm, view_joints, commanded, delta)
             current_scan_offset = float(commanded)
             timer.lap(f"{commanded:+d}도 이동")
             wait_for_scan_settle(
@@ -886,6 +948,9 @@ def main(
         emit_feedback(feedback_callback, successes, "failed")
         raise HarvestExecutionError(str(error), successes) from error
     finally:
+        if camera_opener is not None:  # failed before the first view
+            camera_opener.join()
+            cap = camera_box.pop("cap", cap)
         if cap is not None:
             cap.release()
         cv2.destroyAllWindows()

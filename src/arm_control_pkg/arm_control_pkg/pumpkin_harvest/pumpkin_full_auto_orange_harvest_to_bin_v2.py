@@ -69,6 +69,14 @@ _precomputed_harvest_plans: dict[int, "HarvestPlan"] = {}
 _held_at_bin_hover = False
 
 
+def set_motion_load(arm, load: str) -> None:
+    """Load-graded speed: "empty" / "held" / "descent" (v4's
+    LoadAwareOmxFollower); any other arm ignores it."""
+    set_load = getattr(arm, "set_load", None)
+    if set_load is not None:
+        set_load(load)
+
+
 def next_target_approach_completed() -> None:
     """Notify an optional wrapper after the next pre-alignment completes."""
 
@@ -990,6 +998,7 @@ def harvest_one_direct(
     harvest_index: int,
     harvest_total: int,
 ):
+    set_motion_load(arm, "empty")  # nothing held before the grasp
     current_joints = np.asarray(arm.joints(), dtype=float)
     bypass_high_delta_guard = bool(
         direct_hover_approach_delta_guard_bypass_enabled()
@@ -1078,6 +1087,7 @@ def harvest_one_direct(
                 f"요청 {approach_plan['requested_total_duration']:.2f}초 / "
                 f"적용 {approach_plan['actual_total_duration']:.2f}초"
             )
+            set_motion_load(arm, "descent")  # this path ends at the grasp
             joint_trajectory.move_joints_continuous(
                 arm,
                 approach_plan["segments"],
@@ -1089,6 +1099,7 @@ def harvest_one_direct(
                 f"[연속 파지 접근 fallback] {error}; 기존 정지형 "
                 "⑫~⑬ 접근을 사용합니다."
             )
+            set_motion_load(arm, "empty")
             use_continuous_to_grasp = False
 
     high_approach_was_commanded = False
@@ -1130,6 +1141,8 @@ def harvest_one_direct(
             )
             high_approach_was_commanded = True
     use_staged_final_approach = not use_continuous_to_grasp
+    # The descent to grasp keeps the default speed and servo profile.
+    set_motion_load(arm, "descent")
     if use_staged_final_approach and direct_final_approach_enabled():
         try:
             # Read feedback after the actual direct-descent start pose. The
@@ -1188,6 +1201,7 @@ def harvest_one_direct(
         stall_guard=True,
         wait=True,
     )
+    set_motion_load(arm, "held")
 
     holding = True
     try:

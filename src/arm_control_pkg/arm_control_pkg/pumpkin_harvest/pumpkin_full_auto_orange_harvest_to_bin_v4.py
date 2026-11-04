@@ -35,10 +35,43 @@ SCAN_ROTATION_DURATION_FACTOR = (
 # trapezoid at 95 % of the servo profile (41.2 deg/s, 215 deg/s^2), so the
 # servo follows without lag. The old quintic peaked at 1.875x its average:
 # 30 deg 1.33 -> 0.96 s, 120 deg 5.33 -> 3.27 s, first -140 deg ~4.0 -> 3.78 s.
-SCAN_TRAPEZOID_SPEED_DPS = 39.0
-SCAN_TRAPEZOID_ACCEL_DPS2 = 200.0
+# Scan moves (incl. the first one from FOLDED/READY) are trapezoids led by
+# joint1 at SCAN_TRAPEZOID_SPEED_DPS; the -50 -> +70 crossing (first positive
+# view after a negative one) at SCAN_CROSSING_SPEED_DPS. joint1's servo
+# profile is raised for each move to follow it (speed / SCAN_PROFILE_HEADROOM)
+# and set back to the load phase's profile right after; every other joint
+# stays under the load phase's profile (the move slows down if needed).
+# 1.5x the previous 58 deg/s / 200 deg/s^2 sweep (time / 1.5): speed x1.5,
+# acceleration x2.25 = 450 deg/s^2 (under the empty phase's 23 units).
+# Crossing: speed x2 at the same acceleration (a full 2x in time would need
+# 800 deg/s^2 = 38 units, far past the official 25 that tripped the supply).
+# 30 deg 0.81 -> 0.54 s, crossing 2.36 -> 1.29 s, FOLDED -> -140 view ~1.85 s.
+SCAN_TRAPEZOID_SPEED_DPS = 87.0
+SCAN_CROSSING_SPEED_DPS = 116.0
+SCAN_TRAPEZOID_ACCEL_DPS2 = 450.0
+SCAN_PROFILE_HEADROOM = 0.95
+PROFILE_VELOCITY_UNIT_DPS = 1.374      # 0.229 rpm
+PROFILE_ACCEL_UNIT_DPS2 = 21.46        # 214.577 rev/min^2
 DESCENT_DURATION_FACTOR = 0.90
 MIN_ROTATION_DURATION_SEC = 2.0
+
+# Load-graded arm speed, everything but the descent to grasp. Each phase runs
+# commanded move times `speedup` x faster and raises the servo profile of the
+# 5 joints (not the gripper) to follow: velocity x speedup, acceleration x
+# speedup^2. Sharp accelerations trip the power supply (omx_f/config.py: the
+# official 50/25 did): 1.5x = acceleration 2.25x, 23 < 25 units. The empty
+# arm (incl. release -> next pumpkin's hover) and, by request, the held
+# pumpkin (grasp -> bin -> release) both run 1.5x; watch the grip for slip
+# and lower "held" first if it slips or trips. The descent keeps the default
+# profile and timing.
+# Scan-view trapezoids and the gripper keep their own speeds.
+# Units: velocity 1.374 deg/s, acceleration 21.46 deg/s^2.
+MOTION_LOADS = {
+    # load: (speedup, Profile Velocity, Profile Acceleration)
+    "empty": (1.5, 46, 23),
+    "held": (1.5, 46, 23),
+    "descent": (1.0, 30, 10),
+}
 
 BIN_HOVER_MIN_DURATION_SEC = 1.0
 BIN_DESCENT_MIN_DURATION_SEC = 2.0
@@ -477,13 +510,112 @@ def post_scan_return_rotation_duration(delta_deg: float) -> float:
     return max(requested, velocity_floor, acceleration_floor)
 
 
-def move_to_scan_view(arm, view_joints, _commanded_deg, _delta_deg) -> None:
-    joint_trajectory.move_joints_trapezoid(
-        arm,
-        view_joints,
-        SCAN_TRAPEZOID_SPEED_DPS,
-        SCAN_TRAPEZOID_ACCEL_DPS2,
+def is_scan_crossing(commanded_deg, delta_deg) -> bool:
+    """The move into the first positive view from a negative one (-50 -> +70)."""
+    if commanded_deg is None or delta_deg is None:
+        return False
+    return commanded_deg > 0.0 > commanded_deg - delta_deg
+
+
+def scan_move_plan(start_joints, view_joints, joint1_speed_dps,
+                   other_speed_dps, other_accel_dps2):
+    """(lead speed, lead accel, joint1 speed, joint1 accel) of the trapezoid
+    (it runs on the joint that changes most; the rest follow in proportion):
+    joint1 at joint1_speed_dps / SCAN_TRAPEZOID_ACCEL_DPS2, every other
+    joint under other_*. None when nothing moves."""
+    d = np.abs(np.degrees(
+        np.asarray(view_joints, dtype=float) - np.asarray(start_joints, dtype=float)))
+    lead = float(np.max(d))
+    if lead <= 0.0:
+        return None
+    speed = accel = math.inf
+    if d[0] > 0.0:
+        speed = joint1_speed_dps * lead / d[0]
+        accel = SCAN_TRAPEZOID_ACCEL_DPS2 * lead / d[0]
+    for change in d[1:]:
+        if change > 0.0:
+            speed = min(speed, other_speed_dps * lead / change)
+            accel = min(accel, other_accel_dps2 * lead / change)
+    return speed, accel, speed * d[0] / lead, accel * d[0] / lead
+
+
+def active_profile(arm) -> tuple[int, int]:
+    """The servo profile the arm's load phase set (driver default if none)."""
+    from omx_f import config as omx_config
+
+    load = MOTION_LOADS.get(getattr(arm, "load", None))
+    if load is None:
+        return omx_config.PROFILE_VELOCITY, omx_config.PROFILE_ACCELERATION
+    return load[1], load[2]
+
+
+def move_to_scan_view(arm, view_joints, commanded_deg, delta_deg) -> None:
+    velocity, acceleration = active_profile(arm)
+    joint1_speed = (SCAN_CROSSING_SPEED_DPS if is_scan_crossing(commanded_deg, delta_deg)
+                    else SCAN_TRAPEZOID_SPEED_DPS)
+    plan = scan_move_plan(
+        arm.joints(), view_joints, joint1_speed,
+        SCAN_PROFILE_HEADROOM * velocity * PROFILE_VELOCITY_UNIT_DPS,
+        SCAN_PROFILE_HEADROOM * acceleration * PROFILE_ACCEL_UNIT_DPS2)
+    if plan is None:
+        return
+    speed, accel, joint1_speed, joint1_accel = plan
+    joint1_profile = (
+        max(velocity, math.ceil(
+            joint1_speed / SCAN_PROFILE_HEADROOM / PROFILE_VELOCITY_UNIT_DPS)),
+        max(acceleration, math.ceil(
+            joint1_accel / SCAN_PROFILE_HEADROOM / PROFILE_ACCEL_UNIT_DPS2)),
     )
+    raised = joint1_profile != (velocity, acceleration)
+    if raised:
+        arm.set_profile(*joint1_profile, joints="joint1")
+    try:
+        joint_trajectory.move_joints_trapezoid(
+            arm, view_joints, speed, accel,
+            max_speed_dps=speed, max_accel_dps2=accel)
+    finally:
+        if raised:  # later moves assume the load phase's profile again
+            arm.set_profile(velocity, acceleration, joints="joint1")
+
+
+class LoadAwareOmxFollower(scan.OmxFollower):
+    """OmxFollower whose move_joints (also park/ready) runs at the load
+    phase's speedup on the matching servo profile; see MOTION_LOADS."""
+
+    load = None
+    time_scale = 1.0
+
+    def connect(self, *args, **kwargs):
+        super().connect(*args, **kwargs)  # writes the driver default profile
+        self.load = None
+        self.set_load("empty")
+        return self
+
+    def set_load(self, load: str) -> None:
+        if load == self.load:
+            return
+        speedup, velocity, acceleration = MOTION_LOADS[load]
+        self.set_profile(velocity, acceleration,
+                         joints=list(scan.omx_robot.JOINT_IDS))
+        self.load, self.time_scale = load, speedup
+        joint_trajectory.set_speedup(speedup)
+        print(f"[속도] {load}: x{speedup:.2f} "
+              f"(Profile 속도 {velocity} / 가속 {acceleration})")
+
+    def move_joints(self, q_goal, duration=None, *, speed=None):
+        if duration:
+            duration = float(duration) / self.time_scale
+        else:
+            speed = (scan.omx_robot.MAX_VEL_DEG_S if speed is None else speed) \
+                * self.time_scale
+        return super().move_joints(q_goal, duration, speed=speed)
+
+
+def install_load_aware_arm() -> None:
+    """scan.main connects a LoadAwareOmxFollower. Only replaces the real
+    driver class: a substituted (test/fake) arm is kept."""
+    if scan.OmxFollower is LoadAwareOmxFollower.__base__:
+        scan.OmxFollower = LoadAwareOmxFollower
 
 
 def configure_selective_speed() -> None:
@@ -509,6 +641,7 @@ def configure_selective_speed() -> None:
     scan.scan_movement_duration = scan_rotation_duration
     scan.post_scan_return_duration = post_scan_return_rotation_duration
     scan.move_to_scan_view = move_to_scan_view
+    install_load_aware_arm()
 
     scan.park_arm = park_at_target_speed
     scan.reset_harvest_motion_state = reset_direct_hover_state
@@ -644,6 +777,7 @@ def deposit_open_then_rise(
     )
     # This wait is for fruit release, not joint settling; keep it fixed.
     time.sleep(BIN_SETTLE_SEC)
+    v2.set_motion_load(arm, "empty")  # released: the empty-arm speed again
 
     # Keep the gripper open until it has cleared the robot/bin obstacles.
     print("[적재] 열린 그리퍼 그대로 적재함 상공 자세로 먼저 복귀합니다.")

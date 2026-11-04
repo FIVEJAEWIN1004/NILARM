@@ -531,3 +531,32 @@ def test_ripe_targets_skip_the_centre_return(monkeypatch):
 
 def test_no_ripe_target_still_returns_to_centre(monkeypatch):
     assert len(run_with_return_sentinel(monkeypatch, [])) == 1
+
+
+# --- load-graded speed: phases switch around the descent / grasp / release ---
+
+def test_load_phases_wrap_descent_held_and_release(monkeypatch):
+    events = []
+    install_fake_hardware(monkeypatch, events, FOUR)
+    no_stdin(monkeypatch)
+
+    class LoadFakeOmx(FakeOmx):
+        def set_load(self, load):
+            events.append(("load", load))
+
+    monkeypatch.setattr(scan, "OmxFollower", lambda: LoadFakeOmx(events))
+    result = v5.run_harvest(target_count=None)
+    assert result.harvested_count == 4
+
+    kinds = [e[1] if e[0] == "load" else e[0] for e in events]
+    closes = [i for i, k in enumerate(kinds) if k == "close"]
+    assert len(closes) == 4
+    for close in closes:
+        # the descent (default speed) runs right before the grasp ...
+        last_load = max(i for i in range(close) if events[i][0] == "load")
+        assert kinds[last_load] == "descent"
+        # ... the held phase starts right after it and lasts until release
+        assert kinds[close + 1] == "held"
+        release = kinds.index("open", close)
+        assert "empty" not in kinds[close + 1:release]
+        assert kinds[release + 1] == "empty"
