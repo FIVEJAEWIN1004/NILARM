@@ -10,6 +10,18 @@ if [[ ! -f "${NILARM_WS}/install/setup.bash" ]]; then
     echo "nilarm: not built yet; run ${NILARM_REPO}/scripts/setup_pinky.sh" >&2
     exit 1
 fi
+# ksam_nilarm_ready's DISABLED standby launch holds the camera and the LED:
+# a second launch dies on "camera busy" (and LED ws2811_init fails). Stop it
+# first, like Ctrl+C in its terminal (SIGINT to its process group).
+standby_file="${NILARM_REPO}/.nilarm_logs/standby.pid"
+standby="$(cat "${standby_file}" 2>/dev/null)"
+if [[ -n "${standby}" ]] && grep -qa 'competition.launch' "/proc/${standby}/cmdline" 2>/dev/null; then
+    echo "nilarm: 대기 중인 Pinky launch(pid ${standby}, ksam_nilarm_ready)를 먼저 종료합니다"
+    kill -INT -- "-${standby}" 2>/dev/null
+    for _ in $(seq 1 100); do kill -0 "${standby}" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "${standby}" 2>/dev/null && kill -KILL -- "-${standby}" 2>/dev/null
+    rm -f "${standby_file}"
+fi
 if [[ "${NILARM_AUTO_START:-1}" == "1" ]]; then
     # Sidecar; exits by itself when the launch (this PID after exec) is gone.
     NILARM_LAUNCH_PID=$$ "${here}/nilarm-start" &
