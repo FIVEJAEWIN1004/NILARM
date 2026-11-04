@@ -224,8 +224,64 @@ warmup)
     start_server || exit 1
     wait_log_ready "${log_size}" || exit 1
     ;;
+preflight)
+    # ksam_check (Pinky) over SSH, read-only: never starts/stops the server or
+    # moves the arm. stdin = Pinky's `sha256sum` list of its robot files.
+    # Prints OK|WARN|FAIL<TAB>item<TAB>detail lines; exit 1 if any FAIL.
+    pinky_sums="$(cat)"
+    code_paths="scripts src/nilarm_bringup src/pinky_camera_drive src/pinky_media src/interfaces_pkg"
+    out() { printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
+    arm="$(in_harvest_env timeout 60 python3 -m arm_control_pkg.pumpkin_harvest.preflight 2>&1)"
+    if grep -qP '^(OK|WARN|FAIL)\t' <<<"${arm}"; then
+        grep -P '^(OK|WARN|FAIL)\t' <<<"${arm}"
+    else
+        out FAIL "노트북 OMX 환경" "점검 모듈 실행 실패: $(tail -n 1 <<<"${arm}")"
+    fi
+    if use_desktop_display && in_harvest_env timeout 20 python3 -c 'import cv2, numpy
+cv2.imshow("nilarm check", numpy.zeros((8, 8, 3), "uint8")); cv2.waitKey(1)
+cv2.destroyAllWindows()' >/dev/null 2>&1; then
+        out OK "노트북 화면" "스캔 창 표시 가능 (${DISPLAY})"
+    else
+        out FAIL "노트북 화면" "스캔 창을 띄울 수 없음 -> 노트북 화면 로그인/잠금 해제"
+    fi
+    if pids="$(server_pids)"; then
+        if (( $(wc -l <<<"${pids}") > 1 )); then
+            out FAIL "수확 서버" "${pids//$'\n'/ } 여러 개 실행 중 -> 하나만 남기세요"
+        elif [[ ! -f "${pid_file}" || -n "$(newer_src "${pid_file}")" ]]; then
+            out WARN "수확 서버" "실행 중이지만 코드가 그 뒤에 바뀜 -> ksam_nilarm_ready 로 재시작"
+        else
+            out OK "수확 서버" "실행 중 (pid ${pids}, 최신 코드)"
+        fi
+    else
+        out WARN "수확 서버" "꺼져 있음 -> ksam_nilarm_ready 로 켜세요 (ksam_nilarm_7th 도 켜 줌)"
+    fi
+    ac="$(cat /sys/class/power_supply/A*/online 2>/dev/null | head -1)"
+    bat="$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -1)"
+    if [[ "${ac}" == 1 ]]; then
+        out OK "노트북 전원" "충전기 연결${bat:+ (배터리 ${bat}%)}"
+    elif [[ -n "${bat}" ]] && (( bat < 30 )); then
+        out FAIL "노트북 전원" "배터리 ${bat}%, 충전기 없음 -> 충전기 연결"
+    else
+        out WARN "노트북 전원" "충전기 없음${bat:+ (배터리 ${bat}%)}"
+    fi
+    if [[ -z "${pinky_sums}" ]]; then
+        out WARN "코드 동기화" "Pinky 파일 목록을 받지 못해 비교 못함"
+    else
+        stale="$(cd "${repo}" && git ls-files -- ${code_paths} \
+            | grep -v '/test/' | while read -r f; do
+                want="$(sha256sum "${f}" | cut -d' ' -f1)"
+                have="$(awk -v f="${f}" '$2 == f {print $1; exit}' <<<"${pinky_sums}")"
+                [[ "${have}" == "${want}" ]] || echo "${f}"
+            done)"
+        if [[ -z "${stale}" ]]; then
+            out OK "코드 동기화" "Pinky 코드가 노트북과 같음"
+        else
+            out FAIL "코드 동기화" "Pinky와 다른 파일 $(wc -l <<<"${stale}")개: $(head -3 <<<"${stale}" | paste -sd' ')... -> 노트북에서 Pinky로 복사"
+        fi
+    fi
+    ;;
 *)
-    echo "usage: $0 start|check|status|build|restart|prescan|match|warmup" >&2
+    echo "usage: $0 start|check|status|build|restart|prescan|match|warmup|preflight" >&2
     exit 2
     ;;
 esac

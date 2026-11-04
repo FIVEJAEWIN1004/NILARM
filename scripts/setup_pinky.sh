@@ -49,9 +49,11 @@ if [[ "$1" != "--no-command" ]]; then
     ln -sfn "${repo}/scripts/ksam_nilarm_7th" "$HOME/.local/bin/ksam_nilarm_7th"
     # Before the match: laptop /harvest server only (arm stays still).
     ln -sfn "${repo}/scripts/ksam_nilarm_ready" "$HOME/.local/bin/ksam_nilarm_ready"
+    # Pre-match check (read-only): Pinky + laptop arm + link, then a verdict.
+    ln -sfn "${repo}/scripts/ksam_check" "$HOME/.local/bin/ksam_check"
     # Drive-only test: no laptop/arm, ENTER departs STATION.
     ln -sfn "${repo}/scripts/pinky_drive_test" "$HOME/.local/bin/pinky_drive_test"
-    echo "Installed: ~/.local/bin/nilarm, ~/.local/bin/nilarm-start, ~/.local/bin/ksam_hsv_calibrate, ~/.local/bin/ksam_nilarm_7th, ~/.local/bin/ksam_nilarm_ready, ~/.local/bin/pinky_drive_test"
+    echo "Installed: ~/.local/bin/nilarm, ~/.local/bin/nilarm-start, ~/.local/bin/ksam_hsv_calibrate, ~/.local/bin/ksam_nilarm_7th, ~/.local/bin/ksam_nilarm_ready, ~/.local/bin/ksam_check, ~/.local/bin/pinky_drive_test"
     case ":$PATH:" in
         *":$HOME/.local/bin:"*) ;;
         *) echo "~/.local/bin is not on PATH in this shell; open a new login shell (ssh again)." ;;

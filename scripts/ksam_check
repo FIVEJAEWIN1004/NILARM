@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# PINKY: pre-match check (`ksam_check`, linked by setup_pinky.sh). Read-only:
+# starts nothing, moves nothing. Checks Pinky (camera, battery, build, Wi-Fi),
+# the laptop over ONE SSH call (run_harvest_server.sh preflight: arm servos /
+# camera / calibration / model / screen / server / power / code sync) and
+# that Pinky sees the laptop /harvest server on ROS. Ends with a verdict:
+# exit 0 = OK to run ksam_nilarm_7th, 1 = a FAIL item (each says how to fix).
+repo="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-99}"
+code_paths=(scripts src/nilarm_bringup src/pinky_camera_drive src/pinky_media src/interfaces_pkg)
+results=""
+add() { results+="$1"$'\t'"$2"$'\t'"$3"$'\n'; }
+
+echo "[KSAM 점검] 확인 중... (아무것도 실행하거나 움직이지 않습니다)"
+
+# --- Pinky (camera before nilarm_env.sh: it unsets the custom libcamera path)
+if timeout 10 rpicam-hello --list-cameras 2>&1 | grep -qE '^[0-9]+ : '; then
+    add OK "Pinky 카메라" "$(timeout 10 rpicam-hello --list-cameras 2>&1 | grep -m1 -oE '^[0-9]+ : [^ ]+')"
+else
+    add FAIL "Pinky 카메라" "카메라 인식 안 됨 -> 카메라 리본 케이블 확인 후 재부팅"
+fi
+
+battery="$(timeout 10 python3 -c 'from pinkylib import Battery
+b = Battery(); v = b.get_voltage()
+print(f"{v:.2f} {max(0, min(100, (v - 6.8) / 0.8 * 100)):.0f}")' 2>/dev/null)"
+if [[ -z "${battery}" ]]; then
+    add WARN "Pinky 배터리" "전압을 읽지 못함"
+else
+    read -r volts percent <<<"${battery}"
+    if (( percent < 30 )); then
+        add FAIL "Pinky 배터리" "${volts} V (${percent}%) -> 충전/교체"
+    elif (( percent < 60 )); then
+        add WARN "Pinky 배터리" "${volts} V (${percent}%) -> 경기 전 충전 권장"
+    else
+        add OK "Pinky 배터리" "${volts} V (${percent}%)"
+    fi
+fi
+
+if source "${repo}/src/nilarm_bringup/scripts/nilarm_env.sh" >/dev/null 2>&1 \
+        && command -v ros2 >/dev/null; then
+    if [[ -d "${NILARM_WS}/install/pinky_camera_drive" ]]; then
+        add OK "Pinky ROS/빌드" "ROS_DOMAIN_ID=${ROS_DOMAIN_ID}, .pinky_ws 빌드 있음"
+    else
+        add FAIL "Pinky ROS/빌드" "빌드 없음 -> ./scripts/setup_pinky.sh"
+    fi
+else
+    add FAIL "Pinky ROS/빌드" "ROS 환경 로드 실패 -> nilarm_env.sh 경로 확인"
+fi
+
+standby="$(cat "${repo}/.nilarm_logs/standby.pid" 2>/dev/null)"
+if [[ -n "${standby}" ]] && grep -qa 'competition.launch' "/proc/${standby}/cmdline" 2>/dev/null; then
+    add OK "Pinky 실행 상태" "ksam_nilarm_ready 대기 중 (pid ${standby}, 주행 DISABLED)"
+elif pgrep -f 'competition.launch.py' >/dev/null; then
+    add WARN "Pinky 실행 상태" "nilarm 이 이미 실행 중 -> 새로 시작하려면 먼저 Ctrl+C"
+else
+    add OK "Pinky 실행 상태" "주행 노드 꺼져 있음 (시작 준비됨)"
+fi
+
+# --- Laptop link (same address/key rules as ksam_nilarm_7th)
+if [[ -z "${NILARM_LAPTOP_HOST}" && -f "${repo}/.nilarm_remote_env" ]]; then
+    source "${repo}/.nilarm_remote_env"
+    [[ -n "${SSH_CLIENT}" ]] && NILARM_LAPTOP_HOST="${SSH_CLIENT%% *}"
+fi
+wifi="$(iwgetid -r 2>/dev/null)"
+laptop_lines=""
+if [[ -z "${NILARM_LAPTOP_HOST}" || -z "${NILARM_LAPTOP_USER}" ]]; then
+    add FAIL "노트북 연결" "주소 설정 없음 -> scripts/setup_remote_harvest.sh <user>@<laptop_ip>"
+elif ! ping -c 1 -W 2 "${NILARM_LAPTOP_HOST}" >/dev/null 2>&1; then
+    add FAIL "노트북 연결" "${NILARM_LAPTOP_HOST} 응답 없음 (Pinky Wi-Fi: ${wifi:-없음}) -> 같은 Wi-Fi인지, 노트북 IP 확인"
+else
+    key="${NILARM_SSH_KEY:-$HOME/.ssh/nilarm_laptop_ed25519}"
+    ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes
+              -o HostKeyAlias=nilarm-laptop -o ConnectTimeout="${NILARM_SSH_TIMEOUT:-5}"
+              -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -T)
+    [[ -f "${key}" ]] && ssh_opts+=(-i "${key}" -o IdentitiesOnly=yes)
+    runner="\$HOME/${NILARM_LAPTOP_REPO:-NILARM}/scripts/run_harvest_server.sh"
+    sums="$(cd "${repo}" && find "${code_paths[@]}" -type f \
+        -not -path '*/__pycache__/*' -not -path '*/test/*' -not -name '*.bak*' \
+        -print0 2>/dev/null | xargs -0 -r sha256sum)"
+    laptop_lines="$(timeout 150 ssh "${ssh_opts[@]}" \
+        "${NILARM_LAPTOP_USER}@${NILARM_LAPTOP_HOST}" \
+        "[ -f \"${runner}\" ] || exit 127; ROS_DOMAIN_ID=${ROS_DOMAIN_ID} bash \"${runner}\" preflight" \
+        <<<"${sums}")"
+    rc=$?
+    case ${rc} in
+        0) add OK "노트북 연결" "${NILARM_LAPTOP_USER}@${NILARM_LAPTOP_HOST} SSH 정상 (Wi-Fi: ${wifi:-?})"
+           results+="$(grep -P '^(OK|WARN|FAIL)\t' <<<"${laptop_lines}")"$'\n' ;;
+        127) add FAIL "노트북 연결" "노트북에 ~/${NILARM_LAPTOP_REPO:-NILARM} 없음" ;;
+        124) add FAIL "노트북 연결" "노트북 점검 시간 초과 (150 s)" ;;
+        255) add FAIL "노트북 연결" "SSH 실패 -> 노트북 SSH 서버/키 확인 (scripts/setup_remote_harvest.sh)" ;;
+        *) add FAIL "노트북 연결" "노트북 점검 실패 (rc=${rc})" ;;
+    esac
+fi
+
+# --- ROS across the two machines: only testable once the server runs
+if grep -qP '^OK\t수확 서버' <<<"${results}"; then
+    servers="$(timeout 15 ros2 action info /harvest 2>/dev/null | awk '/^Action servers:/ {print $NF; exit}')"
+    if [[ "${servers}" == 1 ]]; then
+        add OK "ROS 통신" "Pinky에서 노트북 /harvest 서버가 보임"
+    else
+        add FAIL "ROS 통신" "노트북 서버는 켜져 있는데 Pinky에서 안 보임 (servers=${servers:-0}) -> 같은 ROS_DOMAIN_ID(${ROS_DOMAIN_ID}), Wi-Fi 멀티캐스트 차단 여부 확인"
+    fi
+elif grep -qP '^(WARN|FAIL)\t수확 서버' <<<"${results}"; then
+    add WARN "ROS 통신" "수확 서버가 최신 상태로 켜진 뒤 확인 가능 -> ksam_nilarm_ready 후 다시 ksam_check"
+fi
+
+# --- Report
+echo
+fails=0 warns=0
+while IFS=$'\t' read -r status item detail; do
+    [[ -z "${status}" ]] && continue
+    case "${status}" in
+        OK) mark="[ OK ]" ;;
+        WARN) mark="[주의]"; warns=$((warns + 1)) ;;
+        FAIL) mark="[실패]"; fails=$((fails + 1)) ;;
+    esac
+    printf '%s %s: %s\n' "${mark}" "${item}" "${detail}"
+done <<<"${results}"
+echo
+if (( fails > 0 )); then
+    echo "==> 실행하면 안 됩니다: [실패] ${fails}개를 먼저 고치세요 (주의 ${warns}개)."
+    exit 1
+elif (( warns > 0 )); then
+    echo "==> 실행해도 됩니다 (ksam_nilarm_7th). 단, [주의] ${warns}개를 확인하세요."
+else
+    echo "==> 모두 정상. 실행해도 됩니다 (ksam_nilarm_7th)."
+fi
+exit 0
