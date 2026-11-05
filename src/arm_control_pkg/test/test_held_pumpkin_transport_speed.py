@@ -228,7 +228,7 @@ def test_held_floors():
     assert transport.HELD_FOLD_MIN_DURATION_SEC == pytest.approx(1.0)
     assert transport.HELD_BIN_ROTATION_MIN_DURATION_SEC == pytest.approx(1.0)
     assert speed.BIN_HOVER_MIN_DURATION_SEC == pytest.approx(1.0)
-    assert speed.BIN_DESCENT_MIN_DURATION_SEC == pytest.approx(2.0)
+    assert speed.BIN_DESCENT_MIN_DURATION_SEC == pytest.approx(1.0)
     assert speed.OPEN_GRIPPER_RISE_MIN_DURATION_SEC == pytest.approx(1.9)
 
 
@@ -294,7 +294,7 @@ def test_deposit_with_taught_bin_poses(monkeypatch):
     assert arm.gripper_calls[0] == (
         default_gripper_value,
         speed.BIN_RELEASE_GRIPPER_DURATION_SEC,
-        {"stall_guard": True, "wait": True},
+        {"stall_guard": True, "wait": False},  # opens while the arm rises
     )
     assert arm.gripper_calls[1][2] == {
         "stall_guard": False,
@@ -306,7 +306,7 @@ def test_deposit_with_taught_bin_poses(monkeypatch):
     assert hover_s == pytest.approx(
         np.max(np.abs(np.degrees(hover - folded)))
         * 1.875 / transport.SERVO_PROFILE_VELOCITY_DPS)
-    assert descent_s == pytest.approx(2.0)  # ⑰ j2 42.63 deg, floor
+    assert descent_s == pytest.approx(1.95, abs=0.01)  # ⑰ j2 42.63 deg, above the 1.0 s floor
     assert rise_s == pytest.approx(1.95, abs=0.01)  # ⑲ j2 42.63 deg
     # Requested 3.0 s would exceed 41.2 deg/s; use the safe velocity floor.
     assert fold_s == pytest.approx(
@@ -318,12 +318,13 @@ def test_deposit_with_taught_bin_poses(monkeypatch):
         assert peak_dps(start, target, duration) <= (
             transport.SERVO_PROFILE_VELOCITY_DPS + 1e-9)
     # No pause at bin hover (e76218b) or at the drop pose (release at once);
-    # fruit release keeps its 0.7 s wait, the rise its 0.3 s settle.
-    assert sleeps == pytest.approx([0.7, 0.3])
+    # no fruit-release wait (the arm rises while the gripper opens), the rise
+    # keeps its 0.3 s settle.
+    assert sleeps == pytest.approx([0.0, 0.3])
     assert arm.events == [
         "move",
         "move",
-        "release_gripper", ("sleep", 0.7),
+        "release_gripper", ("sleep", 0.0),
         "move", ("sleep", 0.3),
         "restore_gripper", "move",
     ]
@@ -351,7 +352,7 @@ def test_direct_next_target_returns_at_bin_hover(monkeypatch):
     assert len(arm.moves) == 3
     np.testing.assert_array_equal(arm.moves[-1][0], hover)
     assert all(not np.array_equal(target, folded) for target, _d in arm.moves)
-    assert sleeps == pytest.approx([0.7])  # release wait; no settle: next pumpkin
+    assert sleeps == pytest.approx([0.0])  # release wait; no settle: next pumpkin
     assert speed._direct_hover_pending
 
 
@@ -418,7 +419,7 @@ def test_last_pumpkin_cleanup_uses_safe_dedicated_sequence(
     ]
     assert arm.gripper_calls[0][2] == {
         "stall_guard": True,
-        "wait": True,
+        "wait": False,
     }
     (fold_joints, fold_s), (center_joints, center_s) = arm.moves[-2:]
     np.testing.assert_array_equal(fold_joints, folded)
@@ -582,6 +583,55 @@ def test_deposit_skips_hover_move_when_transport_ended_there(monkeypatch):
     assert not transport._held_at_bin_hover
 
 
+def held_transport_to_bin(monkeypatch, gate):
+    """Rotate-to-hover from the fruit's fold pose, v4 hooks installed."""
+    hover, _folded, _camera = install_taught_bin(monkeypatch)
+    drop = transport._BIN_DROP_JOINTS
+    prealign = hover + deg_joints(60, -30, 25, 15, 0)
+    monkeypatch.setattr(transport, "rotate_to_hover_enabled", lambda: True)
+    monkeypatch.setattr(transport, "hover_to_drop_blend_duration",
+                        speed.hover_to_drop_blend_duration)
+    monkeypatch.setattr(speed, "wait_at_hover_before_first_drop", gate)
+    arm = FeedbackArm(prealign)
+    monkeypatch.setattr(arm, "start", prealign)
+    # direct lift off: only the fold + rotate-to-hover part runs
+    monkeypatch.setattr(transport, "direct_lift_to_escape_enabled", lambda: False)
+    stages = [prealign] * 4
+    transport.move_held_pumpkin_to_bin(arm, prealign, stages)
+    return arm, hover, drop
+
+
+def test_held_transport_passes_hover_in_motion_and_ends_at_drop(monkeypatch):
+    arm, hover, drop = held_transport_to_bin(monkeypatch, gate=None)
+
+    assert transport._held_at_bin_drop and not transport._held_at_bin_hover
+    assert not any(np.array_equal(t, hover) for t, _d in arm.moves)
+    path = np.asarray(arm.streamed)
+    np.testing.assert_array_equal(path[-1], drop)
+    assert any(np.array_equal(p, hover) for p in path)  # hover reached exactly
+    # below hover every joint stays between its hover and drop values
+    after_hover = path[next(i for i, p in enumerate(path)
+                            if np.array_equal(p, hover)):]
+    assert np.all(after_hover >= np.minimum(hover, drop) - 1e-9)
+    assert np.all(after_hover <= np.maximum(hover, drop) + 1e-9)
+
+    # The deposit then releases at once: no hover move, no second descent.
+    arm.moves.clear()
+    arm.start = drop
+    speed.deposit_open_then_rise(
+        arm, {"camera_joints": np.zeros(5)}, 0.3, is_last=False)
+    assert not any(np.array_equal(t, drop) for t, _d in arm.moves)
+    assert not transport._held_at_bin_drop
+
+
+def test_held_transport_stops_at_hover_while_first_harvest_wait_pending(
+        monkeypatch):
+    arm, hover, _drop = held_transport_to_bin(monkeypatch, gate=lambda: True)
+
+    assert transport._held_at_bin_hover and not transport._held_at_bin_drop
+    np.testing.assert_array_equal(arm.moves[-1][0], hover)
+
+
 def test_direct_lift_runs_extra_1_5x_within_the_profile_floors(monkeypatch):
     grasp = deg_joints(-126.4, 10, 20, 30, 0)
     plus10 = grasp + deg_joints(0, -3.4, -0.6, 4.0, 0)
@@ -605,3 +655,59 @@ def test_direct_lift_runs_extra_1_5x_within_the_profile_floors(monkeypatch):
     assert after == pytest.approx(max(before / 1.5, floor), abs=0.011)
     assert after < before
     assert transport.LIFT_EXTRA_SPEEDUP == pytest.approx(1.5)
+
+
+def test_gripper_profile_is_restored_only_after_an_async_move_ends(monkeypatch):
+    from omx_f import config as omx_config
+
+    events, busy = [], [True, True, False]
+
+    class Arm:
+        def set_profile(self, v, a, joints=None):
+            events.append(("profile", v, a))
+
+        def gripper_busy(self):
+            events.append("busy?")
+            return busy.pop(0)
+
+    monkeypatch.setattr(transport.time, "sleep", lambda _s: None)
+    with transport.gripper_profile_off(Arm()):
+        events.append("work")
+    assert events == [
+        ("profile", 0, 0), "work", "busy?", "busy?", "busy?",
+        ("profile", omx_config.PROFILE_VELOCITY, omx_config.PROFILE_ACCELERATION),
+    ]
+
+
+def record_profile_moves(monkeypatch, arm):
+    def trapezoid(_arm, target, *_a, **_k):
+        arm.streamed.append(np.asarray(target, dtype=float))
+        arm.start = np.asarray(target, dtype=float)
+    monkeypatch.setattr(speed.joint_trajectory, "move_joints_trapezoid", trapezoid)
+    arm.load = "held"
+
+
+def test_held_transport_is_profile_trapezoids_through_the_same_waypoints(
+        monkeypatch):
+    hover, _folded, _camera = install_taught_bin(monkeypatch)
+    drop = transport._BIN_DROP_JOINTS
+    stages = [deg_joints(0, 10, 0, 0, 0) * k for k in (3, 2, 1, 0)]
+    prealign = deg_joints(5, 40, 0, 0, 0)
+    monkeypatch.setattr(speed, "wait_at_hover_before_first_drop", None)
+    monkeypatch.setattr(transport, "held_transport_to_drop",
+                        speed.trapezoid_held_transport)
+    arm = RecordingArm(stages[3])
+    record_profile_moves(monkeypatch, arm)
+
+    transport.move_held_pumpkin_to_bin(arm, prealign, stages)
+
+    via40 = stages[1] + 0.2 * (stages[0] - stages[1])
+    for got, want in zip(arm.streamed, (via40, prealign, hover, drop)):
+        np.testing.assert_allclose(got, want)
+    assert len(arm.streamed) == 4 and arm.moves == []
+    assert transport._held_at_bin_drop
+
+    # first pumpkin: the pre-scan waits at hover -> v2's own moves
+    monkeypatch.setattr(speed, "wait_at_hover_before_first_drop", lambda: True)
+    assert not speed.trapezoid_held_transport(arm, prealign, stages)
+

@@ -12,6 +12,7 @@ Changes from v1:
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import math
@@ -54,7 +55,9 @@ FINAL_APPROACH_DURATIONS_SEC = (2.5, 2.0, 2.0)
 # 6.5 s / 4.0 = 1.6 s: about the servo-profile floor of a typical descent.
 DIRECT_FINAL_APPROACH_SPEEDUP = 4.0
 DIRECT_FINAL_APPROACH_MIN_DURATION_SEC = 0.5
-GRIPPER_CLOSE_DURATION_SEC = 1.5  # current-limited: stops on the pumpkin
+# current-limited: stops on the pumpkin. Runs with the gripper servo profile
+# off (gripper_profile_off): the profile alone needed ~0.9 s to close.
+GRIPPER_CLOSE_DURATION_SEC = 0.4
 # Lift approximately 40 mm clear of the floor, then pass that waypoint without
 # stopping as the arm folds in the pumpkin's direction.
 LIFT_TO_FOLD_VIA_CLEARANCE_M = 0.040
@@ -71,6 +74,37 @@ _ORIGINAL_PRINT_SUMMARY = scan.print_summary
 _precomputed_harvest_plans: dict[int, "HarvestPlan"] = {}
 # True once move_held_pumpkin_to_bin already ended at bin hover.
 _held_at_bin_hover = False
+# True once it passed bin hover without stopping and ended at the drop pose.
+_held_at_bin_drop = False
+# Joint speed cap while passing bin hover on the way down to the drop pose
+# (joints that reverse there still stop). Tune on the real arm.
+HOVER_TO_DROP_VIA_SPEED_DPS = 20.0
+
+
+# [시간] per harvest stage; harvest_one_direct resets it per pumpkin.
+cycle_timer = scan.PhaseTimer()
+
+
+@contextmanager
+def gripper_profile_off(arm):
+    """Gripper moves inside run at their trajectory's speed: the gripper
+    servo's profile is off (0 = no limit) and restored once any async gripper
+    move has ended. Its current limit still bounds the force."""
+    from omx_f import config as omx_config
+
+    set_profile = getattr(arm, "set_profile", None)
+    gripper = scan.omx_robot.GRIPPER
+    if set_profile is not None:
+        set_profile(0, 0, joints=gripper)
+    try:
+        yield
+    finally:
+        busy = getattr(arm, "gripper_busy", None)
+        while busy is not None and busy():
+            time.sleep(0.005)
+        if set_profile is not None:
+            set_profile(omx_config.PROFILE_VELOCITY,
+                        omx_config.PROFILE_ACCELERATION, joints=gripper)
 
 
 def set_motion_load(arm, load: str) -> None:
@@ -128,6 +162,23 @@ def direct_lift_to_escape_enabled() -> bool:
 def rotate_to_hover_enabled() -> bool:
     """Keep rotate-folded then unfold unless the wrapper merges them."""
     return False
+
+
+def skip_prealign_rotation_enabled() -> bool:
+    """Keep the joint1 rotation stop before +80 mm unless the wrapper opts in."""
+    return False
+
+
+def held_transport_to_drop(arm, prealign_joints, joints_stages) -> bool:
+    """Grasp -> bin drop pose by the wrapper's own moves; False (the default,
+    nothing moved) = the moves below."""
+    return False
+
+
+def hover_to_drop_blend_duration(hover, drop) -> float | None:
+    """Hover -> drop time to blend into the rotate-to-hover move; None keeps
+    the stop at bin hover (the default, and whenever the wrapper needs it)."""
+    return None
 
 
 def plan_direct_lift_to_escape(arm, actual_start, joints_stages, prealign):
@@ -810,8 +861,12 @@ def move_held_pumpkin_to_bin(
     joints_stages: list[np.ndarray],
 ) -> None:
     """Lift, fold at the fruit angle, then rotate directly to the bin angle."""
+    global _held_at_bin_hover, _held_at_bin_drop
     if _BIN_FOLDED_JOINTS is None:
         raise RuntimeError("적재함 운반 자세가 준비되지 않았습니다.")
+    if held_transport_to_drop(arm, prealign_joints, joints_stages):
+        _held_at_bin_drop = True
+        return
 
     # All lift IK stages remain validated even when only +80 mm is commanded.
     lift_path = [np.asarray(arm.joints(), dtype=float)] + [
@@ -890,7 +945,6 @@ def move_held_pumpkin_to_bin(
             ),
         )
 
-    global _held_at_bin_hover
     if rotate_to_hover_enabled() and _BIN_HOVER_JOINTS is not None:
         # Rotation moves joint1, the unfold joints 2-4: one move does both
         # instead of stopping at the folded bin pose in between.
@@ -904,15 +958,33 @@ def move_held_pumpkin_to_bin(
                 speedup=HELD_BIN_MOVE_SPEEDUP,
             ),
         )
-        arm.move_joints(
+        hover_duration = held_segment_duration_2x(
+            prealign_joints,
             _BIN_HOVER_JOINTS,
-            duration=held_segment_duration_2x(
-                prealign_joints,
-                _BIN_HOVER_JOINTS,
-                current_duration=current_duration,
-                minimum_duration=HELD_BIN_ROTATION_MIN_DURATION_SEC,
-            ),
+            current_duration=current_duration,
+            minimum_duration=HELD_BIN_ROTATION_MIN_DURATION_SEC,
         )
+        drop_duration = (
+            None if _BIN_DROP_JOINTS is None
+            else hover_to_drop_blend_duration(_BIN_HOVER_JOINTS, _BIN_DROP_JOINTS)
+        )
+        if drop_duration is not None:
+            # Hover is still reached exactly, and on the way down every joint
+            # stays between its hover and drop values (plan() rejects
+            # overshoot), like the stop-at-hover descent.
+            try:
+                joint_trajectory.move_joints_continuous(
+                    arm,
+                    ((_BIN_HOVER_JOINTS, hover_duration),
+                     (_BIN_DROP_JOINTS, drop_duration)),
+                    (HOVER_TO_DROP_VIA_SPEED_DPS,),
+                )
+                print("[운반] 적재함 상공을 멈추지 않고 지나 놓기 자세에 도착했습니다.")
+                _held_at_bin_drop = True
+                return
+            except ValueError as error:
+                print(f"[상공 연속 하강 fallback] {error}; 상공에서 멈춥니다.")
+        arm.move_joints(_BIN_HOVER_JOINTS, duration=hover_duration)
         _held_at_bin_hover = True
         return
 
@@ -1013,6 +1085,7 @@ def harvest_one_direct(
     harvest_total: int,
 ):
     set_motion_load(arm, "empty")  # nothing held before the grasp
+    cycle_timer.reset()
     current_joints = np.asarray(arm.joints(), dtype=float)
     bypass_high_delta_guard = bool(
         direct_hover_approach_delta_guard_bypass_enabled()
@@ -1146,12 +1219,15 @@ def harvest_one_direct(
             )
             high_approach_was_commanded = True
     elif not use_continuous_to_grasp:
-        move_to_prealign(arm, prealign, prealign_duration)
+        # Skipping the rotation stop needs the +80 mm move to do the rotation.
+        if skip_high_approach or not skip_prealign_rotation_enabled():
+            move_to_prealign(arm, prealign, prealign_duration)
         next_target_approach_completed()
         if not skip_high_approach:
             move_to_high_approach(arm, joints_stages[0], high_approach_duration)
             high_approach_was_commanded = True
     use_staged_final_approach = not use_continuous_to_grasp
+    cycle_timer.lap(f"{harvest_index}번 회전·상공 이동")
     # The descent to grasp keeps the default speed and servo profile.
     set_motion_load(arm, "descent")
     if use_staged_final_approach and direct_final_approach_enabled():
@@ -1206,12 +1282,15 @@ def harvest_one_direct(
                 duration=duration,
             )
 
+    cycle_timer.lap(f"{harvest_index}번 하강")
     print("[집기] 전류 제한을 사용해 그리퍼를 닫습니다.")
-    arm.close_gripper(
-        duration=GRIPPER_CLOSE_DURATION_SEC,
-        stall_guard=True,
-        wait=True,
-    )
+    with gripper_profile_off(arm):
+        arm.close_gripper(
+            duration=GRIPPER_CLOSE_DURATION_SEC,
+            stall_guard=True,
+            wait=True,
+        )
+    cycle_timer.lap(f"{harvest_index}번 집기")
     if scan.grasp_missed(arm):
         # Shut on nothing: open again, rise back to +80 mm (the descent's path
         # reversed, still at its speed) and let the caller look again.
@@ -1233,6 +1312,7 @@ def harvest_one_direct(
     holding = True
     try:
         move_held_pumpkin_to_bin(arm, prealign, joints_stages)
+        cycle_timer.lap(f"{harvest_index}번 들어올림·운반")
         deposit_and_prepare_next(
             arm,
             calibration,

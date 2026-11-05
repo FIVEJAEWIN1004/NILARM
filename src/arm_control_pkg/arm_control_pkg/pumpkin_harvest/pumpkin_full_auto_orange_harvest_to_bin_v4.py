@@ -70,16 +70,28 @@ MIN_ROTATION_DURATION_SEC = 2.0
 # moves get the full 2.25x (= 1.5 x 1.5), short ones stop at the acceleration
 # floor. The descent keeps the default profile and timing.
 # Units: velocity 1.374 deg/s, acceleration 21.46 deg/s^2.
+# Profile Acceleration for every motion phase (21.46 deg/s^2 per unit).
+# The official 25 once tripped the supply, so 23 was the ceiling; trying
+# above it now. Power trip (servos go limp, arm drops) -> step back down:
+# 25 = +4 %, 28 = +10 % (ran clean), 32 = +18 % on acceleration-bound moves vs 23.
+MOTION_ACCEL = 32
+# Profile Velocity (1.374 deg/s per unit): 170 = 233.6 deg/s (130 ran clean).
+# XL430-W250 joints: Velocity Limit 265, ~57 rpm (249) unloaded at 12 V.
+MOTION_VELOCITY = 170
+MOTION_SPEEDUP = 5.0  # quintic moves: duration / 5, floored at the profile
 MOTION_LOADS = {
     # load: (speedup, Profile Velocity, Profile Acceleration)
-    # 2.25 x 1.2 x 1.1 = 2.97: 90 = 123.7 deg/s (82 = 112.7 for 2.7), 494 deg/s^2
-    "empty": (2.97, 90, 23),
-    "held": (2.97, 90, 23),
-    "descent": (1.0, 30, 10),
+    # 4.0: 130 = 178.6 deg/s, 494 deg/s^2 (was 2.97 / 90 = 123.7 deg/s).
+    # Most moves are acceleration-bound; velocity speeds up the long ones.
+    # The descent to grasp runs on the same fast profile (was 1.0 / 30 / 10);
+    # its quintic still ends at zero speed on the pumpkin.
+    "empty": (MOTION_SPEEDUP, MOTION_VELOCITY, MOTION_ACCEL),
+    "held": (MOTION_SPEEDUP, MOTION_VELOCITY, MOTION_ACCEL),
+    "descent": (MOTION_SPEEDUP, MOTION_VELOCITY, MOTION_ACCEL),
 }
 
 BIN_HOVER_MIN_DURATION_SEC = 1.0
-BIN_DESCENT_MIN_DURATION_SEC = 2.0
+BIN_DESCENT_MIN_DURATION_SEC = 1.0
 OPEN_GRIPPER_RISE_MIN_DURATION_SEC = 1.9
 # ㉑ cleanup keeps the fold on the shared 21.9 deg/s safety limit.
 LAST_PUMPKIN_GRIPPER_RESTORE_DURATION_SEC = 1.5
@@ -96,7 +108,10 @@ NEXT_TARGET_GRIPPER_RESTORE_DURATION_SEC = 3.0 / 1.6
 # the current speed. This applies to both intermediate and final pumpkins.
 BIN_GRIPPER_RESTORE_EXTRA_SPEEDUP = 2.0
 NEXT_TARGET_FOLD_SPEEDUP = 1.6
-BIN_SETTLE_SEC = 0.7
+# Fruit-release wait after the gripper starts opening. 0: the arm rises while
+# the gripper opens (RELEASE_WHILE_RISING); the pumpkin drops from ~50 mm.
+BIN_SETTLE_SEC = 0.0
+RELEASE_WHILE_RISING = True
 # Short pause after an arm-motion waypoint.  The separate 0.7 s fruit-release
 # wait remains unchanged so the pumpkin can clear the gripper.
 BIN_WAYPOINT_SETTLE_SEC = 0.3
@@ -147,8 +162,22 @@ SPLIT_HOVER_TRAVEL_FROM_DESCENT = True
 # joint-space paths, ~1.5x shorter (76 deg: 1.05 s; 100 deg rotation: ~1.3 s
 # instead of ~2.0 s). The descent from +80 mm is unchanged.
 HIGH_APPROACH_TRAPEZOID = True
-HIGH_APPROACH_ACCEL_DPS2 = 450.0
-ENABLE_CONTINUOUS_HELD_TRANSPORT = False
+# No extra cap: trapezoids run at 95 % of the phase's profile acceleration.
+HIGH_APPROACH_ACCEL_DPS2 = math.inf
+# Held pumpkin: rotate-to-hover and the descent to the drop pose in one
+# blended move (hover passed in motion). The first pumpkin still stops at
+# hover while the pre-scan waits for /harvest there.
+ENABLE_CONTINUOUS_HELD_TRANSPORT = True
+# From bin hover straight to +80 mm above the next pumpkin in one trapezoid
+# (rotation and unfold together); no joint1 rotation stop first.
+ENABLE_SKIP_PREALIGN_ROTATION = True
+# Held pumpkin: grasp -> ~+40 mm -> fold -> bin hover -> drop as load-profile
+# trapezoids (same waypoints; the quintics peak at 1.875x their average).
+# The first pumpkin keeps v2's moves while the pre-scan waits at hover.
+ENABLE_TRAPEZOID_HELD_TRANSPORT = True
+# Also skip the fold pose: ~+40 mm straight to bin hover (~0.5 s shorter, but
+# the held pumpkin passes lower over the field).
+HELD_TRANSPORT_SKIP_FOLD = False
 ENABLE_CONTINUOUS_APPROACH_TO_GRASP = False
 ENABLE_DIRECT_LIFT_TO_ESCAPE = True
 # Rotate to the bin and unfold to bin hover in one move (no stop between).
@@ -194,6 +223,7 @@ def reset_direct_hover_state() -> None:
     _direct_last_park_duration = None
     v2._precomputed_harvest_plans.clear()
     v2._held_at_bin_hover = False
+    v2._held_at_bin_drop = False
 
 
 def complete_direct_hover_transition() -> None:
@@ -232,12 +262,44 @@ def should_use_continuous_approach_to_grasp() -> bool:
     return bool(ENABLE_CONTINUOUS_APPROACH_TO_GRASP)
 
 
+def should_skip_prealign_rotation() -> bool:
+    return bool(ENABLE_SKIP_PREALIGN_ROTATION)
+
+
 def should_rotate_to_hover() -> bool:
     return bool(ENABLE_ROTATE_TO_HOVER)
 
 
 def should_use_direct_lift_to_escape() -> bool:
     return bool(ENABLE_DIRECT_LIFT_TO_ESCAPE)
+
+
+def trapezoid_held_transport(arm, prealign, joints_stages) -> bool:
+    """ENABLE_TRAPEZOID_HELD_TRANSPORT: grasp to the bin drop pose; False =
+    flag off or the first pumpkin's /harvest wait (it stops at hover)."""
+    if (not ENABLE_TRAPEZOID_HELD_TRANSPORT or wait_at_hover_before_first_drop
+            or v2._BIN_HOVER_JOINTS is None or v2._BIN_DROP_JOINTS is None):
+        return False
+    plus30, plus80 = (np.asarray(joints_stages[i], dtype=float) for i in (1, 0))
+    ratio = (v2.LIFT_TO_FOLD_VIA_CLEARANCE_M - 0.030) / (0.080 - 0.030)
+    path = [("+40mm 리프트", plus30 + ratio * (plus80 - plus30))]
+    if not HELD_TRANSPORT_SKIP_FOLD:
+        path.append(("수확 방향 접힘", np.asarray(prealign, dtype=float)))
+    path += [("적재함 상공", v2._BIN_HOVER_JOINTS), ("적재함 놓기", v2._BIN_DROP_JOINTS)]
+    for label, target in path:
+        move_on_profile(arm, target, v2.duration_for_target_joint_speed(
+            np.asarray(arm.joints(), dtype=float), target, min_duration=0.3),
+            label)
+    return True
+
+
+def hover_to_drop_blend_duration(hover, drop):
+    """The deposit's own hover -> drop time, or None to stop at hover
+    (flag off, or the first pumpkin's /harvest wait is still pending)."""
+    if not ENABLE_CONTINUOUS_HELD_TRANSPORT or wait_at_hover_before_first_drop:
+        return None
+    return v2.duration_for_target_joint_speed(
+        hover, drop, min_duration=BIN_DESCENT_MIN_DURATION_SEC)
 
 
 def last_cleanup_duration_3x(
@@ -493,8 +555,10 @@ def recover_direct_hover_for_cleanup(arm) -> bool:
 def wait_for_manual_departure_signal() -> None:
     """Debug-only manual gate; needs a terminal (stdin), never the server."""
     input(
-        "\n[주행 출발 준비] 마지막 호박 적재와 그리퍼 상승이 완료됐습니다. "
-        "주행 출발 신호 시점을 확인하려면 Enter: "
+        "\n[주행 출발 준비] 마지막 호박 "
+        + ("그리퍼가 열렸습니다. " if DEPARTURE_AT_LAST_RELEASE
+           else "적재와 그리퍼 상승이 완료됐습니다. ")
+        + "주행 출발 신호 시점을 확인하려면 Enter: "
     )
     print("[주행 출발 신호] Enter 확인 완료. 로봇팔 정리를 계속합니다.")
 
@@ -502,8 +566,10 @@ def wait_for_manual_departure_signal() -> None:
 def continue_without_departure_signal() -> None:
     """Default with no ROS run: no keyboard, nothing sent (v5 sends ㉔)."""
     print(
-        "\n[주행 출발 준비] 마지막 호박 적재와 그리퍼 상승이 완료됐습니다. "
-        "자동으로 로봇팔 정리를 계속합니다."
+        "\n[주행 출발 준비] 마지막 호박 "
+        + ("그리퍼가 열렸습니다. " if DEPARTURE_AT_LAST_RELEASE
+           else "적재와 그리퍼 상승이 완료됐습니다. ")
+        + "자동으로 로봇팔 정리를 계속합니다."
     )
 
 
@@ -744,6 +810,9 @@ def configure_selective_speed() -> None:
     )
     v2.direct_lift_to_escape_enabled = should_use_direct_lift_to_escape
     v2.rotate_to_hover_enabled = should_rotate_to_hover
+    v2.skip_prealign_rotation_enabled = should_skip_prealign_rotation
+    v2.held_transport_to_drop = trapezoid_held_transport
+    v2.hover_to_drop_blend_duration = hover_to_drop_blend_duration
     scan.HARVEST_FROM_LAST_SCAN_VIEW = ENABLE_HARVEST_FROM_LAST_SCAN_VIEW
 
 
@@ -775,22 +844,17 @@ def park_at_target_speed(arm) -> None:
         _direct_last_park_duration = None
 
 
-def release_gripper(arm, value: float) -> None:
+def release_gripper(arm, value: float, wait: bool = True) -> None:
     """Open to `value` in BIN_RELEASE_GRIPPER_DURATION_SEC with the gripper
-    servo's profile off (0 = no limit), then the driver default again."""
-    from omx_f import config as omx_config
-
-    set_profile = getattr(arm, "set_profile", None)
-    gripper = scan.omx_robot.GRIPPER
-    if set_profile is not None:
-        set_profile(0, 0, joints=gripper)
-    try:
+    servo's profile off (0 = no limit). wait=False: opens in the background;
+    the caller's own v2.gripper_profile_off restores the profile after it."""
+    if not wait:
+        arm.gripper(value, duration=BIN_RELEASE_GRIPPER_DURATION_SEC,
+                    stall_guard=True, wait=False)
+        return
+    with v2.gripper_profile_off(arm):
         arm.gripper(value, duration=BIN_RELEASE_GRIPPER_DURATION_SEC,
                     stall_guard=True, wait=True)
-    finally:
-        if set_profile is not None:
-            set_profile(omx_config.PROFILE_VELOCITY,
-                        omx_config.PROFILE_ACCELERATION, joints=gripper)
 
 
 def deposit_open_then_rise(
@@ -816,7 +880,9 @@ def deposit_open_then_rise(
         ("적재함 방향 접힘", v2._BIN_FOLDED_JOINTS),
     )
 
-    if v2._held_at_bin_hover:  # transport already ended at bin hover
+    already_at_drop = v2._held_at_bin_drop  # transport blended hover -> drop
+    v2._held_at_bin_drop = False
+    if already_at_drop or v2._held_at_bin_hover:  # transport ended at hover
         v2._held_at_bin_hover = False
     else:
         print("[적재] 호박을 든 채 적재함 상공으로 이동합니다.")
@@ -854,38 +920,44 @@ def deposit_open_then_rise(
                 "호박을 든 자세 그대로 토크를 유지합니다.")
         print("[Pinky 도착] /harvest 수신. 바로 적재합니다.")
 
-    print("[적재] 새로 저장한 놓기 자세로 하강합니다.")
-    arm.move_joints(
-        v2._BIN_DROP_JOINTS,
-        duration=v2.duration_for_target_joint_speed(
-            v2._BIN_HOVER_JOINTS,
+    if not already_at_drop:
+        print("[적재] 새로 저장한 놓기 자세로 하강합니다.")
+        arm.move_joints(
             v2._BIN_DROP_JOINTS,
-            min_duration=BIN_DESCENT_MIN_DURATION_SEC,
-        ),
-    )
+            duration=v2.duration_for_target_joint_speed(
+                v2._BIN_HOVER_JOINTS,
+                v2._BIN_DROP_JOINTS,
+                min_duration=BIN_DESCENT_MIN_DURATION_SEC,
+            ),
+        )
     if BIN_DROP_SETTLE_SEC > 0.0:
         settle_after_arm_move(arm, v2._BIN_DROP_JOINTS, BIN_DROP_SETTLE_SEC)
 
     print("[적재] 그리퍼를 열어 주황 호박을 놓습니다.")
-    release_gripper(arm, default_gripper_value)
-    if is_last and DEPARTURE_AT_LAST_RELEASE:
-        departure_signal_gate()  # Pinky departs now (see the flag)
-    # This wait is for fruit release, not joint settling; keep it fixed.
-    time.sleep(BIN_SETTLE_SEC)
-    v2.set_motion_load(arm, "empty")  # released: the empty-arm speed again
+    with v2.gripper_profile_off(arm):  # restored once the opening has ended
+        if RELEASE_WHILE_RISING:
+            release_gripper(arm, default_gripper_value, wait=False)
+        else:
+            release_gripper(arm, default_gripper_value)
+        if is_last and DEPARTURE_AT_LAST_RELEASE:
+            departure_signal_gate()  # Pinky departs now (see the flag)
+        # This wait is for fruit release, not joint settling; keep it fixed.
+        time.sleep(BIN_SETTLE_SEC)
+        v2.set_motion_load(arm, "empty")  # released: the empty-arm speed again
 
-    # Keep the gripper open until it has cleared the robot/bin obstacles.
-    print("[적재] 열린 그리퍼 그대로 적재함 상공 자세로 먼저 복귀합니다.")
-    move_on_profile(
-        arm,
-        v2._BIN_HOVER_JOINTS,
-        v2.duration_for_target_joint_speed(
-            v2._BIN_DROP_JOINTS,
+        # Keep the gripper open until it has cleared the robot/bin obstacles.
+        print("[적재] 열린 그리퍼 그대로 적재함 상공 자세로 먼저 복귀합니다.")
+        move_on_profile(
+            arm,
             v2._BIN_HOVER_JOINTS,
-            min_duration=OPEN_GRIPPER_RISE_MIN_DURATION_SEC,
-        ),
-        "적재함 상공 복귀",
-    )
+            v2.duration_for_target_joint_speed(
+                v2._BIN_DROP_JOINTS,
+                v2._BIN_HOVER_JOINTS,
+                min_duration=OPEN_GRIPPER_RISE_MIN_DURATION_SEC,
+            ),
+            "적재함 상공 복귀",
+        )
+    v2.cycle_timer.lap("놓기·상공 복귀")
     direct_next = not is_last and DIRECT_NEXT_TARGET_FROM_BIN_HOVER
     # Straight on to the next pumpkin: its rotation starts from rest anyway,
     # so no settle here. The last pumpkin keeps it (departure_ready follows).

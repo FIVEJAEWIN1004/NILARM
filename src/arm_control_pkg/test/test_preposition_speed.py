@@ -112,7 +112,7 @@ def test_prealign_uses_joint1_change_from_actual_start(
         "stall_guard": True,
         "wait": True,
     }]
-    assert harvest.GRIPPER_CLOSE_DURATION_SEC == pytest.approx(1.5)
+    assert harvest.GRIPPER_CLOSE_DURATION_SEC == pytest.approx(0.4)
 
 
 def test_short_high_approach_keeps_floor(monkeypatch):
@@ -292,7 +292,7 @@ def test_competition_enables_requested_direct_paths():
     assert not speed.ENABLE_CONTINUOUS_APPROACH_TO_GRASP
     assert speed.ENABLE_DIRECT_LIFT_TO_ESCAPE
     assert speed.ENABLE_DIRECT_FINAL_APPROACH
-    assert not speed.ENABLE_CONTINUOUS_HELD_TRANSPORT
+    assert speed.ENABLE_CONTINUOUS_HELD_TRANSPORT  # hover passed in motion
     assert speed.DIRECT_NEXT_TARGET_FROM_BIN_HOVER
     assert not speed.ENABLE_PRECOMPUTED_HARVEST_PLANS
     assert not speed.ENABLE_JOINT_COST_TARGET_ORDER
@@ -585,3 +585,20 @@ def test_direct_guard_bypass_requires_all_three_conditions(monkeypatch):
         speed, "DIRECT_HOVER_BYPASS_APPROACH_DELTA_GUARD", False
     )
     assert not speed.should_bypass_direct_hover_approach_delta_guard()
+
+
+@pytest.mark.parametrize("skip", [True, False])
+def test_skip_prealign_rotation_goes_straight_to_plus80(monkeypatch, skip):
+    calls = []
+    monkeypatch.setattr(harvest, "skip_prealign_rotation_enabled", lambda: skip)
+    monkeypatch.setattr(harvest, "move_to_prealign",
+                        lambda _arm, target, _d: calls.append(("prealign", target)))
+    monkeypatch.setattr(harvest, "move_to_high_approach",
+                        lambda _arm, target, _d: calls.append(("high", target)))
+    start = deg_joints(-23.55, -15.4, -21.5, 98.4, 0)
+    prealign = deg_joints(-126.4, -51.94, 31.55, 70.22, -12.39)
+    high = prealign + deg_joints(0, 10, 0, 0, 0)
+    run_safe_approach(monkeypatch, start, prealign, high)
+    kinds = [kind for kind, _target in calls]
+    assert kinds == (["high"] if skip else ["prealign", "high"])
+    np.testing.assert_array_equal(calls[-1][1], high)

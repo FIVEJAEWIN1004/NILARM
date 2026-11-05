@@ -118,8 +118,9 @@ def run_harvest(
     # Pre-scan: grasp the first pumpkin, then wait at bin hover for /harvest.
     v4.wait_at_hover_before_first_drop = before_harvest
 
-    # Use the newly re-taught collision-aware bin poses exactly as saved.
-    v2.DROP_RAISE_M = 0.0
+    # Release 50 mm above the taught drop pose: the pumpkin falls into the
+    # bin, the arm descends and rises 50 mm less (0.0 = the taught pose).
+    v2.DROP_RAISE_M = 0.050
     (
         v2._BIN_HOVER_JOINTS,
         v2._BIN_DROP_JOINTS,
