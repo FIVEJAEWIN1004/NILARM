@@ -188,6 +188,13 @@ def hover_to_drop_blend_duration(hover, drop) -> float | None:
     return None
 
 
+def lift_via_ratio() -> float:
+    """Where LIFT_TO_FOLD_VIA_CLEARANCE_M lies between the +30 mm stage and
+    the top approach stage (scan.grasp.APPROACH_CLEARANCES_M[0])."""
+    top, plus30 = scan.grasp.APPROACH_CLEARANCES_M[:2]
+    return min(1.0, (LIFT_TO_FOLD_VIA_CLEARANCE_M - plus30) / (top - plus30))
+
+
 def plan_direct_lift_to_escape(arm, actual_start, joints_stages, prealign):
     """Plan grasp -> approximately +40 mm -> folded without stopping."""
     start = checked_vector(actual_start, 5, "직접 리프트 실제 시작 관절")
@@ -223,8 +230,8 @@ def plan_direct_lift_to_escape(arm, actual_start, joints_stages, prealign):
         previous = target
 
     plus30, plus80 = lift_targets[1], lift_targets[2]
-    ratio = ((LIFT_TO_FOLD_VIA_CLEARANCE_M - 0.030) / (0.080 - 0.030))
-    via40 = arm.check_limits(plus30 + ratio * (plus80 - plus30), plus30)
+    via40 = arm.check_limits(
+        plus30 + lift_via_ratio() * (plus80 - plus30), plus30)
     folded = arm.check_limits(
         checked_vector(prealign, 5, "수확 방향 접힘"), via40
     )

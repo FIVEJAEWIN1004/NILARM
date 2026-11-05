@@ -156,6 +156,10 @@ ENABLE_SKIP_HIGH_APPROACH = True
 # Every pumpkin: stop at +80 mm above it (that travel is fast; only the
 # descent from +80 mm stays 1x), the first one like the rest.
 SPLIT_HOVER_TRAVEL_FROM_DESCENT = True
+# Height of that stop (and of the grasp-miss rise) above the grasp: the
+# descent starts here. Was 80 mm; pumpkins are 20 mm tall. Above the 40 mm
+# lift via (LIFT_TO_FOLD_VIA_CLEARANCE_M).
+APPROACH_HEIGHT_M = 0.050
 # The moves to the next pumpkin (the joint1 rotation, +80 mm above it) and
 # the open-gripper rise back to bin hover are trapezoids at the load phase's
 # servo profile, not quintics (which peak at 1.875x their average): the same
@@ -338,8 +342,7 @@ def trapezoid_held_transport(arm, prealign, joints_stages) -> bool:
         return False
     grasp = np.asarray(arm.joints(), dtype=float)
     plus30, plus80 = (np.asarray(joints_stages[i], dtype=float) for i in (1, 0))
-    ratio = (v2.LIFT_TO_FOLD_VIA_CLEARANCE_M - 0.030) / (0.080 - 0.030)
-    via40 = plus30 + ratio * (plus80 - plus30)
+    via40 = plus30 + v2.lift_via_ratio() * (plus80 - plus30)
     path = [("+40mm 리프트", via40)]
     skip_fold = HELD_TRANSPORT_SKIP_FOLD or (
         MAP_AWARE_FOLD_SKIP
@@ -827,6 +830,8 @@ def install_load_aware_arm() -> None:
 
 def configure_selective_speed() -> None:
     """Speed up non-descent arm motions; preserve descents and gripper."""
+    scan.grasp.APPROACH_CLEARANCES_M = (
+        (APPROACH_HEIGHT_M,) + tuple(scan.grasp.APPROACH_CLEARANCES_M[1:]))
     scan.base.CAMERA_MOVE_DURATION_SEC *= TRANSIT_DURATION_FACTOR
 
     # 80 mm high approach is a free-space transit motion.

@@ -771,3 +771,15 @@ def test_fold_skip_only_on_the_minus_side(monkeypatch, joint1_deg, moves):
 
     assert speed.trapezoid_held_transport(arm, prealign, stages)
     assert len(arm.streamed) == moves  # plus side keeps the fold (Pinky)
+
+
+def test_approach_height_sets_the_top_stage_and_the_lift_via(monkeypatch):
+    monkeypatch.setattr(speed, "APPROACH_HEIGHT_M", 0.050)
+    monkeypatch.setattr(transport.scan, "OmxFollower", transport.scan.OmxFollower)
+    speed.configure_selective_speed()
+    assert transport.scan.grasp.APPROACH_CLEARANCES_M == (0.050, 0.030, 0.010, 0.0)
+    # +40 mm lies half way between +30 and +50 (was 0.2 of +30 -> +80)
+    assert transport.lift_via_ratio() == pytest.approx(0.5)
+    monkeypatch.setattr(speed, "APPROACH_HEIGHT_M", 0.035)  # below the via
+    speed.configure_selective_speed()
+    assert transport.lift_via_ratio() == pytest.approx(1.0)
