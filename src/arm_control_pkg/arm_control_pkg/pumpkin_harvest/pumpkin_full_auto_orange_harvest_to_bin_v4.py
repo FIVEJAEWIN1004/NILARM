@@ -518,6 +518,21 @@ def scan_settle_velocity_tolerances() -> tuple[float, ...]:
         SCAN_SETTLE_OTHER_VELOCITY_TOLERANCE_DPS,) * 4
 
 
+def scan_settle_report(settled: bool) -> str:
+    """One line: what the scan settle waited on last (v2.last_settle)."""
+    info = v2.last_settle
+    head = (f"[스캔 안정] {'완료' if settled else '시간 초과'} "
+            f"{info.get('elapsed', 0.0):.2f}초")
+    blocker = info.get("blocker")
+    if blocker is None:
+        return head + " / 처음부터 안정"
+    kind, joint, value, tolerance, at = blocker
+    unit = "deg/s" if kind == "velocity" else "deg"
+    what = "속도" if kind == "velocity" else "목표 오차"
+    return (f"{head} / 마지막으로 기다린 것: joint{joint + 1} {what} "
+            f"{value:.2f} {unit} (기준 {tolerance:.1f}) @ {at:.2f}초")
+
+
 def settle_after_scan_move(
     arm,
     target_joints,
@@ -541,6 +556,7 @@ def settle_after_scan_move(
         cancel_callback=cancel_callback,
         position_joint_indices=SCAN_SETTLE_POSITION_JOINTS,
     )
+    print(scan_settle_report(settled))
     if not settled:
         # Field diagnosis: which joint kept the scan settle at its timeout.
         try:

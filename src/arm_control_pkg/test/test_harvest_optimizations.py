@@ -301,3 +301,21 @@ def test_scan_settle_lets_joints_2_to_5_ring_slowly_but_not_joint1(monkeypatch):
     joint1 = [np.radians([swing(i), 0, 0, 0, 0]) for i in range(60)]
     assert not harvest.wait_until_arm_settled(
         FeedbackArm(joint1), target, velocity_tolerance_dps=tolerances, **kwargs)
+
+
+def test_scan_settle_reports_what_it_waited_on_last(monkeypatch):
+    clock = install_clock(monkeypatch)
+    target = np.zeros(5)
+    # joint3 creeps 0.1 deg per 0.03 s sample (3.3 deg/s) for 0.3 s, then still
+    creep = [target + np.radians([0, 0, min(i, 10) * 0.1, 0, 0])
+             for i in range(60)]
+    assert harvest.wait_until_arm_settled(
+        FeedbackArm(creep), target, min_settle_sec=0.10, max_settle_sec=1.0,
+        position_tolerance_deg=1.0,
+        velocity_tolerance_dps=speed.scan_settle_velocity_tolerances(),
+        stable_window_sec=0.10, sample_period_sec=0.03,
+        velocity_baseline_sec=0.15, position_joint_indices=(0,))
+    line = speed.scan_settle_report(True)
+    assert line.startswith("[스캔 안정] 완료")
+    assert "joint3 속도" in line and "기준 3.0" in line
+    assert harvest.last_settle["elapsed"] == pytest.approx(clock.now)

@@ -385,6 +385,12 @@ class HarvestPlan:
     original_index: int = 0
 
 
+# The last wait_until_arm_settled: elapsed seconds and the last thing it
+# waited on ("velocity" / "position", joint index, value, tolerance, at
+# seconds); None if it was never unsettled after the first velocity sample.
+last_settle: dict = {}
+
+
 def wait_until_arm_settled(
     arm,
     target_joints,
@@ -413,6 +419,8 @@ def wait_until_arm_settled(
     target = np.asarray(target_joints, dtype=float)
     history: list[tuple[float, np.ndarray]] = []  # (time, joints), oldest first
     stable_since = None
+    last_settle.clear()
+    last_settle.update(elapsed=0.0, blocker=None)
 
     while True:
         if cancel_callback is not None and cancel_callback():
@@ -420,6 +428,7 @@ def wait_until_arm_settled(
         now = time.monotonic()
         remaining = deadline - now
         if remaining <= 0.0:
+            last_settle["elapsed"] = now - started
             return False
         time.sleep(min(float(sample_period_sec), remaining))
         now = time.monotonic()
@@ -441,13 +450,27 @@ def wait_until_arm_settled(
             previous_time, previous = baseline[-1]
             dt = max(now - float(previous_time), 1e-6)
             velocity = np.abs(np.degrees(current - previous)) / dt
-            velocity_ok = bool(np.all(
-                velocity <= np.asarray(velocity_tolerance_dps, dtype=float)))
+            tolerance = np.broadcast_to(
+                np.asarray(velocity_tolerance_dps, dtype=float), velocity.shape)
+            velocity_ok = bool(np.all(velocity <= tolerance))
+            if not velocity_ok:
+                worst = int(np.argmax(velocity / tolerance))
+                last_settle["blocker"] = (
+                    "velocity", worst, float(velocity[worst]),
+                    float(tolerance[worst]), now - started)
         position_diff = current - target
         if position_joint_indices is not None:
             position_diff = position_diff[list(position_joint_indices)]
         position_error = float(np.max(np.abs(np.degrees(position_diff))))
         elapsed = now - started
+        if baseline and position_error > float(position_tolerance_deg):
+            joints = (list(position_joint_indices)
+                      if position_joint_indices is not None
+                      else list(range(len(target))))
+            worst = joints[int(np.argmax(np.abs(position_diff)))]
+            last_settle["blocker"] = (
+                "position", worst, position_error,
+                float(position_tolerance_deg), elapsed)
         stable = (
             elapsed >= float(min_settle_sec)
             and position_error <= float(position_tolerance_deg)
@@ -457,6 +480,7 @@ def wait_until_arm_settled(
             if stable_since is None:
                 stable_since = now
             if now - stable_since >= float(stable_window_sec):
+                last_settle["elapsed"] = now - started
                 return True
         else:
             stable_since = None
