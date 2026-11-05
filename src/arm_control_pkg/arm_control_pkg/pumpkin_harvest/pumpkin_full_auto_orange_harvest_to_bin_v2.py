@@ -81,6 +81,12 @@ _held_at_bin_drop = False
 HOVER_TO_DROP_VIA_SPEED_DPS = 20.0
 
 
+# The scan's pumpkins (all labels), the one being harvested and those already
+# in the bin: what is still on the field (v4's map-aware fold skip).
+_field_clusters: list = []
+_current_target = None
+_harvested: list = []
+
 # [시간] per harvest stage; harvest_one_direct resets it per pumpkin.
 cycle_timer = scan.PhaseTimer()
 
@@ -164,8 +170,9 @@ def rotate_to_hover_enabled() -> bool:
     return False
 
 
-def skip_prealign_rotation_enabled() -> bool:
-    """Keep the joint1 rotation stop before +80 mm unless the wrapper opts in."""
+def skip_prealign_rotation_enabled(prealign=None) -> bool:
+    """Keep the joint1 rotation stop before +80 mm unless the wrapper opts in
+    (for the pumpkin whose rotation pose is `prealign`)."""
     return False
 
 
@@ -821,10 +828,17 @@ def add_global_track_one_to_one(
     )
 
 
+def record_field(clusters) -> None:
+    """A new scan: every pumpkin it found is on the field, none harvested."""
+    _field_clusters[:] = clusters
+    _harvested.clear()
+
+
 def print_summary_with_requested_names(
     clusters: list[scan.PumpkinCluster],
 ) -> list[scan.PumpkinCluster]:
     ripe = _ORIGINAL_PRINT_SUMMARY(clusters)
+    record_field(clusters)
     counts = Counter(cluster.label() for cluster in clusters)
     print("\n========== Pumpkin Count ==========")
     print(f"Orange Pumpkin - {counts['ORANGE']}")
@@ -1084,8 +1098,10 @@ def harvest_one_direct(
     harvest_index: int,
     harvest_total: int,
 ):
+    global _current_target
     set_motion_load(arm, "empty")  # nothing held before the grasp
     cycle_timer.reset()
+    _current_target = cluster
     current_joints = np.asarray(arm.joints(), dtype=float)
     bypass_high_delta_guard = bool(
         direct_hover_approach_delta_guard_bypass_enabled()
@@ -1220,7 +1236,7 @@ def harvest_one_direct(
             high_approach_was_commanded = True
     elif not use_continuous_to_grasp:
         # Skipping the rotation stop needs the +80 mm move to do the rotation.
-        if skip_high_approach or not skip_prealign_rotation_enabled():
+        if skip_high_approach or not skip_prealign_rotation_enabled(prealign):
             move_to_prealign(arm, prealign, prealign_duration)
         next_target_approach_completed()
         if not skip_high_approach:
@@ -1327,6 +1343,7 @@ def harvest_one_direct(
             print("호박과 로봇팔을 직접 받친 뒤 상태를 확인하세요.")
         raise
 
+    _harvested.append(cluster)
     print(f"[완료] {harvest_index}번 주황 호박을 새 적재함에 넣었습니다.")
     return True
 

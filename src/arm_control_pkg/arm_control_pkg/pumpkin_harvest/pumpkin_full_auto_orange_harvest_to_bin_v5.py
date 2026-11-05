@@ -37,6 +37,7 @@ def print_competition_summary(
 ) -> list[scan.PumpkinCluster]:
     """Print maturity totals and the required A-N / B-N ripe-fruit line."""
     ripe = v2._ORIGINAL_PRINT_SUMMARY(clusters)
+    v2.record_field(clusters)  # v4's map-aware fold skip
     maturity_counts = Counter(cluster.label() for cluster in clusters)
 
     a_ripe = sum(zone_for_cluster(cluster) == "A" for cluster in ripe)

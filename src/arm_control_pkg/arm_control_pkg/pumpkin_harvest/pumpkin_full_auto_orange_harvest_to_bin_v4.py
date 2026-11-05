@@ -176,8 +176,20 @@ ENABLE_SKIP_PREALIGN_ROTATION = True
 # The first pumpkin keeps v2's moves while the pre-scan waits at hover.
 ENABLE_TRAPEZOID_HELD_TRANSPORT = True
 # Also skip the fold pose: ~+40 mm straight to bin hover (~0.5 s shorter, but
-# the held pumpkin passes lower over the field).
+# the held pumpkin passes lower over the field). Always, regardless of the map:
 HELD_TRANSPORT_SKIP_FOLD = False
+# Map-aware: skip the fold only when that +40 mm -> hover path keeps the held
+# pumpkin clear of every pumpkin still on the field (scan XY, pumpkins as
+# upright cylinders). Measured pumpkins: 35 mm across, 20 mm tall.
+MAP_AWARE_FOLD_SKIP = True
+# Shortcuts (this fold skip and ENABLE_SKIP_PREALIGN_ROTATION) only on the
+# minus side (joint1 < 0): on the plus side the unfolded arm swings into
+# Pinky, so it rotates folded first, as before.
+MINUS_SIDE_SHORTCUTS_ONLY = True
+PUMPKIN_RADIUS_M = 0.0175
+PUMPKIN_HEIGHT_M = 0.020
+FIELD_CLEARANCE_M = 0.020   # added both sideways and above
+PATH_CHECK_SAMPLES = 40
 ENABLE_CONTINUOUS_APPROACH_TO_GRASP = False
 ENABLE_DIRECT_LIFT_TO_ESCAPE = True
 # Rotate to the bin and unfold to bin hover in one move (no stop between).
@@ -262,8 +274,14 @@ def should_use_continuous_approach_to_grasp() -> bool:
     return bool(ENABLE_CONTINUOUS_APPROACH_TO_GRASP)
 
 
-def should_skip_prealign_rotation() -> bool:
-    return bool(ENABLE_SKIP_PREALIGN_ROTATION)
+def shortcut_allowed(joints) -> bool:
+    """MINUS_SIDE_SHORTCUTS_ONLY: a shortcut only for a minus-side pumpkin."""
+    return not MINUS_SIDE_SHORTCUTS_ONLY or float(joints[0]) < 0.0
+
+
+def should_skip_prealign_rotation(prealign=None) -> bool:
+    return bool(ENABLE_SKIP_PREALIGN_ROTATION) and (
+        prealign is None or shortcut_allowed(prealign))
 
 
 def should_rotate_to_hover() -> bool:
@@ -274,16 +292,60 @@ def should_use_direct_lift_to_escape() -> bool:
     return bool(ENABLE_DIRECT_LIFT_TO_ESCAPE)
 
 
+def field_obstacles() -> list[tuple[float, float]]:
+    """XY of the pumpkins still on the field: the scan's, minus the one in
+    hand and those in the bin (and anything within DUPLICATE_DISTANCE_M of
+    them: a re-scan finds the same pumpkin as a new cluster)."""
+    gone = [c for c in [v2._current_target, *v2._harvested] if c is not None]
+    return [
+        (c.x, c.y) for c in v2._field_clusters
+        if not any(math.hypot(c.x - g.x, c.y - g.y) <= scan.DUPLICATE_DISTANCE_M
+                   for g in gone)
+    ]
+
+
+def held_path_is_clear(arm, grasp, start, end) -> bool:
+    """The joint-space line start -> end (a trapezoid's path) keeps the held
+    pumpkin's bottom clear of every field pumpkin. Its bottom is taken as the
+    floor at `grasp` (flat field): height above the floor = tool z - grasp z.
+    No kinematics or no scan map: False (keep the fold)."""
+    kin = getattr(arm, "kin", None)
+    if kin is None or not v2._field_clusters:
+        return False
+    obstacles = field_obstacles()
+    z0 = float(kin.forward(grasp)[2])
+    start, end = np.asarray(start, dtype=float), np.asarray(end, dtype=float)
+    reach = 2.0 * PUMPKIN_RADIUS_M + FIELD_CLEARANCE_M
+    for s in np.linspace(0.0, 1.0, PATH_CHECK_SAMPLES):
+        x, y, z = kin.forward(start + s * (end - start))
+        if z - z0 >= PUMPKIN_HEIGHT_M + FIELD_CLEARANCE_M:
+            continue
+        for ox, oy in obstacles:
+            if math.hypot(x - ox, y - oy) < reach:
+                print(f"[경로] 접힘 유지: 호박 ({ox:+.3f}, {oy:+.3f}) 위를 "
+                      f"{(z - z0) * 1000:.0f}mm 높이로 지납니다.")
+                return False
+    print(f"[경로] 접힘 생략: +40mm→상공 경로에 호박이 없습니다 "
+          f"(남은 호박 {len(obstacles)}개).")
+    return True
+
+
 def trapezoid_held_transport(arm, prealign, joints_stages) -> bool:
     """ENABLE_TRAPEZOID_HELD_TRANSPORT: grasp to the bin drop pose; False =
     flag off or the first pumpkin's /harvest wait (it stops at hover)."""
     if (not ENABLE_TRAPEZOID_HELD_TRANSPORT or wait_at_hover_before_first_drop
             or v2._BIN_HOVER_JOINTS is None or v2._BIN_DROP_JOINTS is None):
         return False
+    grasp = np.asarray(arm.joints(), dtype=float)
     plus30, plus80 = (np.asarray(joints_stages[i], dtype=float) for i in (1, 0))
     ratio = (v2.LIFT_TO_FOLD_VIA_CLEARANCE_M - 0.030) / (0.080 - 0.030)
-    path = [("+40mm 리프트", plus30 + ratio * (plus80 - plus30))]
-    if not HELD_TRANSPORT_SKIP_FOLD:
+    via40 = plus30 + ratio * (plus80 - plus30)
+    path = [("+40mm 리프트", via40)]
+    skip_fold = HELD_TRANSPORT_SKIP_FOLD or (
+        MAP_AWARE_FOLD_SKIP
+        and shortcut_allowed(grasp)
+        and held_path_is_clear(arm, grasp, via40, v2._BIN_HOVER_JOINTS))
+    if not skip_fold:
         path.append(("수확 방향 접힘", np.asarray(prealign, dtype=float)))
     path += [("적재함 상공", v2._BIN_HOVER_JOINTS), ("적재함 놓기", v2._BIN_DROP_JOINTS)]
     for label, target in path:

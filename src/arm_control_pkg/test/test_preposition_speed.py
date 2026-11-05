@@ -590,7 +590,8 @@ def test_direct_guard_bypass_requires_all_three_conditions(monkeypatch):
 @pytest.mark.parametrize("skip", [True, False])
 def test_skip_prealign_rotation_goes_straight_to_plus80(monkeypatch, skip):
     calls = []
-    monkeypatch.setattr(harvest, "skip_prealign_rotation_enabled", lambda: skip)
+    monkeypatch.setattr(harvest, "skip_prealign_rotation_enabled",
+                        lambda *_a: skip)
     monkeypatch.setattr(harvest, "move_to_prealign",
                         lambda _arm, target, _d: calls.append(("prealign", target)))
     monkeypatch.setattr(harvest, "move_to_high_approach",
@@ -602,3 +603,12 @@ def test_skip_prealign_rotation_goes_straight_to_plus80(monkeypatch, skip):
     kinds = [kind for kind, _target in calls]
     assert kinds == (["high"] if skip else ["prealign", "high"])
     np.testing.assert_array_equal(calls[-1][1], high)
+
+
+@pytest.mark.parametrize(("joint1_deg", "skip"), [(-80.0, True), (100.0, False)])
+def test_prealign_rotation_skipped_only_on_the_minus_side(joint1_deg, skip):
+    from arm_control_pkg.pumpkin_harvest import (
+        pumpkin_full_auto_orange_harvest_to_bin_v4 as v4,
+    )
+    prealign = deg_joints(joint1_deg, -51.94, 31.55, 70.22, -12.39)
+    assert v4.should_skip_prealign_rotation(prealign) is skip

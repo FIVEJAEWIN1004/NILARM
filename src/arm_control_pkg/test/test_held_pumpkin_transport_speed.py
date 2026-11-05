@@ -711,3 +711,63 @@ def test_held_transport_is_profile_trapezoids_through_the_same_waypoints(
     monkeypatch.setattr(speed, "wait_at_hover_before_first_drop", lambda: True)
     assert not speed.trapezoid_held_transport(arm, prealign, stages)
 
+
+
+class XyzKin:
+    """forward(q) = q[:3]: joint values read as tool x, y, z [m]."""
+
+    @staticmethod
+    def forward(q):
+        return np.asarray(q, dtype=float)[:3]
+
+
+def field(monkeypatch, *xy, current=None, harvested=()):
+    import types
+    clusters = [types.SimpleNamespace(x=x, y=y) for x, y in xy]
+    monkeypatch.setattr(transport, "_field_clusters", clusters)
+    monkeypatch.setattr(transport, "_harvested", [clusters[i] for i in harvested])
+    monkeypatch.setattr(transport, "_current_target",
+                        None if current is None else clusters[current])
+
+
+def test_map_aware_fold_skip_checks_the_held_pumpkin_against_the_field(
+        monkeypatch):
+    arm = RecordingArm()
+    arm.kin = XyzKin()
+    grasp = np.zeros(5)
+    low = np.array([0.0, 0.0, 0.03, 0.0, 0.0])        # +30 mm: below a
+    far_low = np.array([0.3, 0.0, 0.03, 0.0, 0.0])    # 20 mm pumpkin + 20 mm
+    far_high = np.array([0.3, 0.0, 0.30, 0.0, 0.0])
+
+    field(monkeypatch, (0.15, 0.0))                   # right under the path
+    assert not speed.held_path_is_clear(arm, grasp, low, far_low)
+    field(monkeypatch, (0.15, 0.06))                  # off to the side (> 55 mm)
+    assert speed.held_path_is_clear(arm, grasp, low, far_low)
+    # rising: low only near the start, where nothing is
+    field(monkeypatch, (0.28, 0.0))
+    assert speed.held_path_is_clear(arm, grasp, low, far_high)
+    # the pumpkin in hand and those in the bin are not obstacles (nor a
+    # re-scan's copy of them within DUPLICATE_DISTANCE_M)
+    field(monkeypatch, (0.0, 0.0), (0.15, 0.0), (0.16, 0.01), current=0,
+          harvested=(1,))
+    assert speed.held_path_is_clear(arm, grasp, low, far_low)
+    # no scan map or no kinematics: keep the fold
+    field(monkeypatch)
+    assert not speed.held_path_is_clear(arm, grasp, low, far_low)
+    field(monkeypatch, (0.15, 0.20))
+    arm.kin = None
+    assert not speed.held_path_is_clear(arm, grasp, low, far_low)
+
+
+@pytest.mark.parametrize(("joint1_deg", "moves"), [(-80.0, 3), (100.0, 4)])
+def test_fold_skip_only_on_the_minus_side(monkeypatch, joint1_deg, moves):
+    install_taught_bin(monkeypatch)
+    stages = [deg_joints(joint1_deg, 10 * k, 0, 0, 0) for k in (3, 2, 1, 0)]
+    prealign = deg_joints(joint1_deg, 40, 0, 0, 0)
+    monkeypatch.setattr(speed, "wait_at_hover_before_first_drop", None)
+    monkeypatch.setattr(speed, "held_path_is_clear", lambda *_a: True)
+    arm = RecordingArm(stages[3])
+    record_profile_moves(monkeypatch, arm)
+
+    assert speed.trapezoid_held_transport(arm, prealign, stages)
+    assert len(arm.streamed) == moves  # plus side keeps the fold (Pinky)
