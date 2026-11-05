@@ -397,17 +397,20 @@ def wait_until_arm_settled(
     sample_period_sec: float = 0.05,
     cancel_callback=None,
     position_joint_indices=None,
+    velocity_baseline_sec: float = 0.0,
 ) -> bool:
     """Return early on stable feedback, falling back to the original timeout.
 
     position_joint_indices limits the position check to those joints (None =
     all); the velocity check always covers every joint.
+    velocity_baseline_sec > 0: velocity is taken against the newest sample at
+    least that old, so a fast sample period does not turn one encoder tick of
+    jitter into a large speed (0 = against the previous sample).
     """
     started = time.monotonic()
     deadline = started + float(max_settle_sec)
     target = np.asarray(target_joints, dtype=float)
-    previous = None
-    previous_time = None
+    history: list[tuple[float, np.ndarray]] = []  # (time, joints), oldest first
     stable_since = None
 
     while True:
@@ -429,9 +432,12 @@ def wait_until_arm_settled(
                 time.sleep(remaining)
             return False
 
-        if previous is None:
+        baseline = [(t, q) for t, q in history
+                    if now - t >= float(velocity_baseline_sec)]
+        if not baseline:
             velocity = np.inf
         else:
+            previous_time, previous = baseline[-1]
             dt = max(now - float(previous_time), 1e-6)
             velocity = float(
                 np.max(np.abs(np.degrees(current - previous))) / dt
@@ -453,8 +459,9 @@ def wait_until_arm_settled(
                 return True
         else:
             stable_since = None
-        previous = current
-        previous_time = now
+        history.append((now, current))
+        if len(baseline) > 1:  # keep only the newest sample old enough
+            del history[:len(baseline) - 1]
 
 
 def duration_for_target_joint_speed(

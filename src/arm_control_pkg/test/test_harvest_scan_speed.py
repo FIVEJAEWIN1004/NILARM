@@ -22,8 +22,9 @@ def trapezoid_points(delta_deg, hz=100.0):
 
 @pytest.mark.parametrize(
     ("delta_deg", "seconds"),
-    # 171.6 deg/s, 450 deg/s^2 (156: 0.52 / 1.12 / 1.25 s; 58 / 200: 0.81 / 2.36 / 2.71 s)
-    [(30, 0.52), (-120, 1.09), (-140, 1.20), (3, 0.17)],
+    # joint1 250 / 70: 326.3 deg/s, 1427 deg/s^2 (230 / 50: 0.35 / 0.70 / 0.77 /
+    # 0.11 s; 200 / 40 phase: 0.39 / 0.78 / 0.86 / 0.14 s)
+    [(30, 0.30), (-120, 0.60), (-140, 0.66), (3, 0.10)],
 )
 def test_scan_view_trapezoid_time_limits_and_exact_end(delta_deg, seconds):
     points, q1 = trapezoid_points(delta_deg)
@@ -40,14 +41,16 @@ def test_scan_view_trapezoid_time_limits_and_exact_end(delta_deg, seconds):
 
 
 def test_scan_trapezoid_stays_inside_servo_profile():
-    # joint1 profile raised for the move; the move itself stays under it
-    assert speed.SCAN_TRAPEZOID_SPEED_DPS == pytest.approx(130.0 * 1.2 * 1.1)
-    assert speed.SCAN_CROSSING_SPEED_DPS == pytest.approx(58.0 * 2.0 * 1.5)  # not x1.2/x1.1
-    assert speed.SCAN_TRAPEZOID_ACCEL_DPS2 == pytest.approx(200.0 * 1.5 ** 2)
-    # never past the empty phase's acceleration (below the 25 that tripped)
-    assert speed.SCAN_TRAPEZOID_ACCEL_DPS2 <= (
-        speed.SCAN_PROFILE_HEADROOM * speed.MOTION_LOADS["empty"][2]
-        * speed.PROFILE_ACCEL_UNIT_DPS2)
+    # 95 % of joint1's own scan profile, the crossing too
+    assert speed.SCAN_TRAPEZOID_SPEED_DPS == pytest.approx(
+        0.95 * speed.SCAN_JOINT1_VELOCITY * 1.374)
+    assert speed.SCAN_CROSSING_SPEED_DPS == speed.SCAN_TRAPEZOID_SPEED_DPS
+    assert speed.SCAN_TRAPEZOID_ACCEL_DPS2 == pytest.approx(
+        0.95 * speed.SCAN_JOINT1_ACCEL * 21.46)
+    # at or above the phase profile, inside the XL430 Velocity Limit (265)
+    assert speed.SCAN_JOINT1_VELOCITY >= speed.MOTION_VELOCITY
+    assert speed.SCAN_JOINT1_ACCEL >= speed.MOTION_ACCEL
+    assert speed.SCAN_JOINT1_VELOCITY <= 265
     with pytest.raises(ValueError):  # default profile still caps everything else
         speed.joint_trajectory.move_joints_trapezoid(
             object(), np.zeros(5), 50.0, 200.0)
@@ -67,7 +70,7 @@ class ProfileArm:
 
 
 CAMERA = [-51.9, 31.6, 70.2, -12.4]
-EMPTY_V = speed.MOTION_LOADS["empty"][1]  # 170 = 233.6 deg/s
+EMPTY_V = speed.MOTION_LOADS["empty"][1]  # 200 = 274.8 deg/s
 LOW_V = 130  # a phase profile below the scan's joint1 need (132 / 134)
 ACC = speed.MOTION_ACCEL
 PROFILE_A = 0.95 * ACC * 21.46  # trapezoid acceleration on the phase profile
@@ -88,13 +91,17 @@ def record_trapezoid(monkeypatch, arm):
     monkeypatch.setattr(speed.joint_trajectory, "move_joints_trapezoid", trapezoid)
 
 
-@pytest.mark.parametrize(("commanded", "delta", "joint1_speed", "velocity"), [
-    (-110.0, 30.0, 171.6, 132),  # normal step: 171.6 deg/s -> Profile 132
-    (70.0, 120.0, 174.0, 134),   # -50 -> +70 crossing: 174 deg/s -> Profile 134
-    (100.0, 30.0, 171.6, 132),
+SCAN_V = round(speed.SCAN_TRAPEZOID_SPEED_DPS, 1)   # 326.3 deg/s
+SCAN_A = round(speed.SCAN_TRAPEZOID_ACCEL_DPS2)     # 1427 deg/s^2
+
+
+@pytest.mark.parametrize(("commanded", "delta"), [
+    (-110.0, 30.0),   # normal step
+    (70.0, 120.0),    # -50 -> +70 crossing (same speed now)
+    (100.0, 30.0),
 ])
 def test_scan_views_raise_joint1_for_the_move_then_restore(
-        monkeypatch, slow_phase, commanded, delta, joint1_speed, velocity):
+        monkeypatch, slow_phase, commanded, delta):
     monkeypatch.setattr(scan, "move_to_scan_view", scan.move_to_scan_view)
     monkeypatch.setattr(scan, "OmxFollower", scan.OmxFollower)  # restore after
     speed.configure_selective_speed()
@@ -102,18 +109,23 @@ def test_scan_views_raise_joint1_for_the_move_then_restore(
     arm = ProfileArm([start] + CAMERA, load="empty")  # 130 / ACC
     record_trapezoid(monkeypatch, arm)
     scan.move_to_scan_view(arm, np.radians([commanded] + CAMERA), commanded, delta)
+    # joint1 raised to its scan profile for the move, then the phase's again
     assert arm.events == [
-        ("profile", velocity, ACC, "joint1"),
-        ("move", joint1_speed, 450, joint1_speed),
+        ("profile", speed.SCAN_JOINT1_VELOCITY, speed.SCAN_JOINT1_ACCEL, "joint1"),
+        ("move", SCAN_V, SCAN_A, SCAN_V),
         ("profile", LOW_V, ACC, "joint1"),
     ]
 
 
-def test_scan_views_need_no_raise_on_the_fast_phase_profile(monkeypatch):
-    arm = ProfileArm([-50.0] + CAMERA, load="empty")  # 170 / ACC
+def test_scan_views_raise_joint1_past_the_fast_phase_profile(monkeypatch):
+    arm = ProfileArm([-50.0] + CAMERA, load="empty")  # 200 / ACC
     record_trapezoid(monkeypatch, arm)
     speed.move_to_scan_view(arm, np.radians([70.0] + CAMERA), 70.0, 120.0)
-    assert arm.events == [("move", 174.0, 450, 174.0)]
+    assert arm.events == [
+        ("profile", speed.SCAN_JOINT1_VELOCITY, speed.SCAN_JOINT1_ACCEL, "joint1"),
+        ("move", SCAN_V, SCAN_A, SCAN_V),
+        ("profile", EMPTY_V, ACC, "joint1"),
+    ]
 
 
 def test_scan_crossing_is_only_the_negative_to_positive_move():
@@ -394,12 +406,12 @@ def deg(joint1):
 
 def test_load_aware_arm_scales_moves_and_floors_them_at_the_profile(load_arm):
     load_arm.set_load("empty")
-    load_arm.move_joints(deg(60), duration=5.0)   # long: full 5x
+    load_arm.move_joints(deg(60), duration=6.0)   # long: full 6x
     load_arm.move_joints(deg(10), duration=0.5)   # short: acceleration floor
     load_arm.move_joints(deg(60))                 # driver default speed, scaled
     load_arm.set_load("empty")                    # same phase: no bus writes
     load_arm.set_load("descent")                  # same fast profile, rewritten
-    load_arm.move_joints(deg(60), duration=5.0)
+    load_arm.move_joints(deg(60), duration=6.0)
     joints = ("joint1", "joint2", "joint3", "joint4", "joint5")  # never the gripper
     accel_floor = round(math.sqrt(5.7735 * 10 / (ACC * 21.46)), 3)
     default = 60 / 20.0 * 1.875  # omx_f duration_for at 20 deg/s
@@ -407,7 +419,7 @@ def test_load_aware_arm_scales_moves_and_floors_them_at_the_profile(load_arm):
         ("profile", EMPTY_V, ACC, joints),
         ("move", 1.0, None),
         ("move", accel_floor, None),
-        ("move", round(default / 5.0, 3), None),
+        ("move", round(default / 6.0, 3), None),
         ("profile", EMPTY_V, ACC, joints),
         ("move", 1.0, None),
     ]
@@ -416,7 +428,7 @@ def test_load_aware_arm_scales_moves_and_floors_them_at_the_profile(load_arm):
 
 def test_load_aware_arm_never_exceeds_the_profile_speed(load_arm):
     load_arm.set_load("held")
-    load_arm.move_joints(deg(150), duration=2.0)   # 2.0 / 5 would be too fast
+    load_arm.move_joints(deg(150), duration=2.0)   # 2.0 / 6 would be too fast
     (_p, (_m, seconds, _s)) = load_arm.calls
     assert seconds == pytest.approx(1.875 * 150 / (EMPTY_V * 1.374), abs=1e-3)
 
@@ -464,7 +476,8 @@ def test_scan_view_on_the_descent_profile_raises_and_restores_both(
     arm = ProfileArm([-50.0] + CAMERA, load="descent")  # 130 / ACC
     record_trapezoid(monkeypatch, arm)
     speed.move_to_scan_view(arm, np.radians([70.0] + CAMERA), 70.0, 120.0)
-    assert arm.events[0] == ("profile", 134, ACC, "joint1")
+    assert arm.events[0] == (
+        "profile", speed.SCAN_JOINT1_VELOCITY, speed.SCAN_JOINT1_ACCEL, "joint1")
     assert arm.events[-1] == ("profile", LOW_V, ACC, "joint1")
 
 
@@ -535,13 +548,13 @@ def test_high_approach_is_a_trapezoid_on_the_load_profile(monkeypatch):
     arm = ProfileArm([0.0] * 5, load="empty")  # 130 / 23
     speed.move_to_high_approach(arm, np.radians([10.0, 75.9, 0, 0, 0]), 3.46)
     (s, a, limits), = calls
-    assert s == pytest.approx(0.95 * EMPTY_V * 1.374)   # 221.9 deg/s
+    assert s == pytest.approx(0.95 * EMPTY_V * 1.374)   # 261.1 deg/s
     assert a == pytest.approx(PROFILE_A)                 # 95 % of the profile
     assert limits == {"max_speed_dps": s, "max_accel_dps2": a}
     assert arm.events == []  # no profile change: it stays in the phase's limits
-    # 75.9 deg at 170 / 32 units: triangle 2 * sqrt(75.9 / 652.4) = 0.68 s
-    # (130 / 28: 0.75 s)
-    assert 75.9 / s + s / a == pytest.approx(0.682, abs=0.01)
+    # 75.9 deg at 200 / 40 units: triangle 2 * sqrt(75.9 / 815.5) = 0.61 s
+    # (170 / 32: 0.68 s, 130 / 28: 0.75 s)
+    assert 75.9 / s + s / a == pytest.approx(0.611, abs=0.01)
 
 
 def test_high_approach_quintic_when_trapezoid_is_off(monkeypatch):
@@ -610,8 +623,8 @@ def test_prealign_rotation_is_a_trapezoid_on_the_load_profile(monkeypatch):
     speed.move_to_prealign(arm, target, 4.5)
     (s, a), = calls
     assert s == pytest.approx(0.95 * EMPTY_V * 1.374) and a == pytest.approx(PROFILE_A)
-    # 100 deg at 170 / 32 units: ~0.79 s (130 / 28: 0.89 s)
-    assert 100 / s + s / a == pytest.approx(0.79, abs=0.01)
+    # 100 deg at 200 / 40 units: ~0.70 s (170 / 32: 0.79 s, 130 / 28: 0.89 s)
+    assert 100 / s + s / a == pytest.approx(0.703, abs=0.01)
 
 
 def test_arm_without_a_load_phase_keeps_the_quintic():
@@ -672,3 +685,11 @@ def test_grasp_check_unreadable_carries_on_as_holding(monkeypatch):
 ])
 def test_rescan_covers_the_side_that_saw_the_pumpkin(seen, views):
     assert scan.rescan_offsets(seen) == views
+
+
+def test_scan_views_use_fewer_frames_with_a_majority(monkeypatch):
+    monkeypatch.setattr(scan, "OmxFollower", scan.OmxFollower)
+    speed.configure_selective_speed()
+    assert (scan.SCAN_FRAME_COUNT, scan.MIN_VIEW_HITS, scan.SCAN_FLUSH_FRAMES) == (
+        speed.SCAN_FRAMES, speed.SCAN_MIN_VIEW_HITS, speed.SCAN_FLUSH_FRAMES)
+    assert scan.MIN_VIEW_HITS * 2 > scan.SCAN_FRAME_COUNT  # still a majority

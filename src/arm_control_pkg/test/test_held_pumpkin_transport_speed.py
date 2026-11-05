@@ -783,3 +783,20 @@ def test_approach_height_sets_the_top_stage_and_the_lift_via(monkeypatch):
     monkeypatch.setattr(speed, "APPROACH_HEIGHT_M", 0.035)  # below the via
     speed.configure_selective_speed()
     assert transport.lift_via_ratio() == pytest.approx(1.0)
+
+
+def test_final_park_runs_slow_on_its_own_profile():
+    events = []
+
+    class Arm(RecordingArm):
+        def set_load(self, load):
+            events.append(("load", load))
+
+        def park(self, duration):
+            events.append(("park", duration))
+
+    arm = Arm(deg_joints(-23.6, -15.4, -21.5, 98.4, 78.5))
+    speed.park_at_target_speed(arm)
+    assert [e[0] for e in events] == ["load", "park"]
+    assert events[0] == ("load", "park")
+    assert speed.MOTION_LOADS["park"][0] == 1.0  # planned time, no speedup

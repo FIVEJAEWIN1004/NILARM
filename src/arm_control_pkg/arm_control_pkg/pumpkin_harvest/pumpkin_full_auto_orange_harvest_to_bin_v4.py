@@ -51,9 +51,8 @@ SCAN_ROTATION_DURATION_FACTOR = (
 # 1.30 -> 1.08 s, FOLDED -> -140 view 1.85 -> 1.39 s.
 # x1.2 x1.1 again for every scan move but the crossing (130 -> 171.6 deg/s;
 # the 30 deg steps stay acceleration-bound).
-SCAN_TRAPEZOID_SPEED_DPS = 171.6
-SCAN_CROSSING_SPEED_DPS = 174.0   # -50 -> +70: unchanged
-SCAN_TRAPEZOID_ACCEL_DPS2 = 450.0
+# Now every scan move runs at 95 % of the motion profile (SCAN_* below
+# MOTION_LOADS): was 171.6 / 174 deg/s at 450 deg/s^2.
 SCAN_PROFILE_HEADROOM = 0.95
 PROFILE_VELOCITY_UNIT_DPS = 1.374      # 0.229 rpm
 PROFILE_ACCEL_UNIT_DPS2 = 21.46        # 214.577 rev/min^2
@@ -73,12 +72,14 @@ MIN_ROTATION_DURATION_SEC = 2.0
 # Profile Acceleration for every motion phase (21.46 deg/s^2 per unit).
 # The official 25 once tripped the supply, so 23 was the ceiling; trying
 # above it now. Power trip (servos go limp, arm drops) -> step back down:
-# 25 = +4 %, 28 = +10 % (ran clean), 32 = +18 % on acceleration-bound moves vs 23.
-MOTION_ACCEL = 32
-# Profile Velocity (1.374 deg/s per unit): 170 = 233.6 deg/s (130 ran clean).
-# XL430-W250 joints: Velocity Limit 265, ~57 rpm (249) unloaded at 12 V.
-MOTION_VELOCITY = 170
-MOTION_SPEEDUP = 5.0  # quintic moves: duration / 5, floored at the profile
+# 25 = +4 %, 28 = +10 %, 32 = +18 % (28 and 32 ran clean), 40 = +32 % on
+# acceleration-bound moves vs 23. Trip -> back to 32.
+MOTION_ACCEL = 40
+# Profile Velocity (1.374 deg/s per unit): 200 = 274.8 deg/s (130, 170 ran
+# clean). XL430-W250 joints: Velocity Limit 265, ~57 rpm (249) unloaded at
+# 12 V, so loaded they may lag here -> back to 170.
+MOTION_VELOCITY = 200
+MOTION_SPEEDUP = 6.0  # quintic moves: duration / 6, floored at the profile
 MOTION_LOADS = {
     # load: (speedup, Profile Velocity, Profile Acceleration)
     # 4.0: 130 = 178.6 deg/s, 494 deg/s^2 (was 2.97 / 90 = 123.7 deg/s).
@@ -88,7 +89,32 @@ MOTION_LOADS = {
     "empty": (MOTION_SPEEDUP, MOTION_VELOCITY, MOTION_ACCEL),
     "held": (MOTION_SPEEDUP, MOTION_VELOCITY, MOTION_ACCEL),
     "descent": (MOTION_SPEEDUP, MOTION_VELOCITY, MOTION_ACCEL),
+    # ㉒ final park after the last pumpkin (Pinky already left): its planned
+    # time (~5 s) on the driver's default profile, not the fast phases.
+    "park": (1.0, 30, 10),
 }
+# Scan moves are joint1-led trapezoids; only joint1 moves between views, so
+# its profile is raised past the phase's for each move (move_to_scan_view)
+# and set back after: 250 / 70 units -> 326 deg/s, 1427 deg/s^2 at 95 %
+# (30 deg steps 0.29 s, the -50 -> +70 crossing 0.60 s; 230 / 50: 0.35 /
+# 0.70 s; the 200 / 40 phase: 0.39 / 0.78 s). 250 ~ the XL430's unloaded
+# 57 rpm at 12 V (Velocity Limit 265). Scan settle timeouts -> lower the
+# acceleration (50); trip -> MOTION_VELOCITY / MOTION_ACCEL.
+SCAN_JOINT1_VELOCITY = 250
+SCAN_JOINT1_ACCEL = 70
+# Frames per scan view (scan's 5 / 3 / 4): a pumpkin counts at a view when
+# SCAN_MIN_VIEW_HITS of SCAN_FRAMES agree (still a majority; the views and
+# the cross-view merge still filter it), after SCAN_FLUSH_FRAMES stale ones
+# (the capture buffer is 1 frame). ~0.15-0.2 s less per view. More false or
+# missed pumpkins -> 5 / 3 / 4 again.
+SCAN_FRAMES = 3
+SCAN_MIN_VIEW_HITS = 2
+SCAN_FLUSH_FRAMES = 2
+SCAN_TRAPEZOID_SPEED_DPS = (
+    SCAN_PROFILE_HEADROOM * SCAN_JOINT1_VELOCITY * PROFILE_VELOCITY_UNIT_DPS)
+SCAN_CROSSING_SPEED_DPS = SCAN_TRAPEZOID_SPEED_DPS
+SCAN_TRAPEZOID_ACCEL_DPS2 = (
+    SCAN_PROFILE_HEADROOM * SCAN_JOINT1_ACCEL * PROFILE_ACCEL_UNIT_DPS2)
 
 BIN_HOVER_MIN_DURATION_SEC = 1.0
 BIN_DESCENT_MIN_DURATION_SEC = 1.0
@@ -210,7 +236,12 @@ ARM_SETTLE_VELOCITY_TOLERANCE_DPS = 0.5
 # 1.76 deg/s, so the 0.5 deg/s / 50 ms check above never passed at a scan view
 # (every view waited the full 1.0 s). Sample every 0.15 s: one tick of jitter
 # = 0.59 deg/s passes, real motion > 1 deg/s does not.
-SCAN_SETTLE_SAMPLE_PERIOD_SEC = 0.15
+# Now sampled every 0.03 s with the velocity still taken over >= 0.15 s
+# (same jitter rejection), held stable for 0.10 s: the settle ends at
+# ~0.25 s instead of stepping 0.46 / 0.61 / 0.76 s on the 0.15 s grid.
+SCAN_SETTLE_SAMPLE_PERIOD_SEC = 0.03
+SCAN_SETTLE_VELOCITY_BASELINE_SEC = 0.15
+SCAN_SETTLE_STABLE_WINDOW_SEC = 0.10
 SCAN_SETTLE_VELOCITY_TOLERANCE_DPS = 1.0
 # Position is checked on joint1 only: field logs showed joint3 holding a
 # constant ~2.3 deg sag at every view (also present when calibrated), which
@@ -492,8 +523,9 @@ def settle_after_scan_move(
         max_settle_sec=max_settle_sec,
         position_tolerance_deg=SCAN_SETTLE_POSITION_TOLERANCE_DEG,
         velocity_tolerance_dps=SCAN_SETTLE_VELOCITY_TOLERANCE_DPS,
-        stable_window_sec=ARM_SETTLE_STABLE_WINDOW_SEC,
+        stable_window_sec=SCAN_SETTLE_STABLE_WINDOW_SEC,
         sample_period_sec=SCAN_SETTLE_SAMPLE_PERIOD_SEC,
+        velocity_baseline_sec=SCAN_SETTLE_VELOCITY_BASELINE_SEC,
         cancel_callback=cancel_callback,
         position_joint_indices=SCAN_SETTLE_POSITION_JOINTS,
     )
@@ -724,11 +756,14 @@ def move_to_scan_view(arm, view_joints, commanded_deg, delta_deg) -> None:
     if plan is None:
         return
     speed, accel, joint1_speed, joint1_accel = plan
+    # (- 1e-9: 300.219 / 0.95 / 1.374 is 230.000...1, not 231)
     joint1_profile = (
         max(velocity, math.ceil(
-            joint1_speed / SCAN_PROFILE_HEADROOM / PROFILE_VELOCITY_UNIT_DPS)),
+            joint1_speed / SCAN_PROFILE_HEADROOM / PROFILE_VELOCITY_UNIT_DPS
+            - 1e-9)),
         max(acceleration, math.ceil(
-            joint1_accel / SCAN_PROFILE_HEADROOM / PROFILE_ACCEL_UNIT_DPS2)),
+            joint1_accel / SCAN_PROFILE_HEADROOM / PROFILE_ACCEL_UNIT_DPS2
+            - 1e-9)),
     )
     raised = joint1_profile != (velocity, acceleration)
     if raised:
@@ -832,6 +867,9 @@ def configure_selective_speed() -> None:
     """Speed up non-descent arm motions; preserve descents and gripper."""
     scan.grasp.APPROACH_CLEARANCES_M = (
         (APPROACH_HEIGHT_M,) + tuple(scan.grasp.APPROACH_CLEARANCES_M[1:]))
+    scan.SCAN_FRAME_COUNT = SCAN_FRAMES
+    scan.MIN_VIEW_HITS = SCAN_MIN_VIEW_HITS
+    scan.SCAN_FLUSH_FRAMES = SCAN_FLUSH_FRAMES
     scan.base.CAMERA_MOVE_DURATION_SEC *= TRANSIT_DURATION_FACTOR
 
     # 80 mm high approach is a free-space transit motion.
@@ -903,6 +941,7 @@ def park_at_target_speed(arm) -> None:
             current_duration=current_duration,
             minimum_duration=PARK_MIN_DURATION_SEC,
         )
+    v2.set_motion_load(arm, "park")
     try:
         arm.park(duration=duration)
     finally:

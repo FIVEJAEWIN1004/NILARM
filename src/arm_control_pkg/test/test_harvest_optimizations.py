@@ -237,3 +237,45 @@ def test_optimization_defaults_keep_hardware_dependent_features_off():
     assert speed.ENABLE_ADAPTIVE_SCAN_SETTLE
     assert not speed.ENABLE_ADAPTIVE_SCAN_EARLY_EXIT
     assert not speed.ENABLE_CONTINUOUS_SAFE_APPROACH
+
+
+def test_scan_settle_fast_sampling_ignores_one_tick_jitter(monkeypatch):
+    clock = install_clock(monkeypatch)
+    target = np.zeros(5)
+    tick = np.radians([0.088, 0, 0, 0, 0])
+    # still at the view, joint1 flickering one encoder tick every sample
+    jitter = [target + (tick if i % 2 else 0.0) for i in range(60)]
+
+    settled = harvest.wait_until_arm_settled(
+        FeedbackArm(jitter),
+        target,
+        min_settle_sec=speed.ARM_SETTLE_MIN_SEC,
+        max_settle_sec=1.0,
+        position_tolerance_deg=speed.SCAN_SETTLE_POSITION_TOLERANCE_DEG,
+        velocity_tolerance_dps=speed.SCAN_SETTLE_VELOCITY_TOLERANCE_DPS,
+        stable_window_sec=speed.SCAN_SETTLE_STABLE_WINDOW_SEC,
+        sample_period_sec=speed.SCAN_SETTLE_SAMPLE_PERIOD_SEC,
+        velocity_baseline_sec=speed.SCAN_SETTLE_VELOCITY_BASELINE_SEC,
+    )
+    assert settled
+    assert clock.now < 0.35  # was >= 0.45 on the 0.15 s grid
+
+    # the same jitter against the previous 0.03 s sample reads 2.9 deg/s
+    clock.now = 0.0
+    assert not harvest.wait_until_arm_settled(
+        FeedbackArm(jitter), target, min_settle_sec=0.10, max_settle_sec=1.0,
+        velocity_tolerance_dps=1.0, sample_period_sec=0.03)
+
+
+def test_scan_settle_still_waits_for_real_motion(monkeypatch):
+    clock = install_clock(monkeypatch)
+    target = np.zeros(5)
+    # creeping 0.05 deg per 0.03 s sample (1.7 deg/s) into the target
+    creep = [np.radians([-1.5 + 0.05 * i, 0, 0, 0, 0]) for i in range(30)]
+    creep += [target] * 30
+    assert harvest.wait_until_arm_settled(
+        FeedbackArm(creep), target, min_settle_sec=0.10, max_settle_sec=3.0,
+        position_tolerance_deg=1.0, velocity_tolerance_dps=1.0,
+        stable_window_sec=0.10, sample_period_sec=0.03,
+        velocity_baseline_sec=0.15)
+    assert clock.now >= 0.9  # not before the creep (30 x 0.03 s) has ended
