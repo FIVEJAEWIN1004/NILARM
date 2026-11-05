@@ -9,17 +9,18 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-from omx_f import OmxFollower
 from .. import pumpkin_detected_approach_validation as base
 from .. import pumpkin_multiangle_approach_validation as multi
 from . import pumpkin_multiangle_xy_micro_adjust as common
 
 
 VERIFY_LIFT_M = 0.030
-VERIFY_HOLD_SEC = 1.0
-VERIFY_GRIPPER_CLOSE_DURATION_SEC = 4.0
-VERIFY_GRIPPER_OPEN_DURATION_SEC = 3.0
-VERIFY_LIFT_DURATION_SEC = 6.0
+# Grasp check, faster (was 1.0 / 4.0 / 3.0 / 6.0 s): the gripper close stays
+# current-limited, the 30 mm lift runs on the calibration profile.
+VERIFY_HOLD_SEC = 0.5
+VERIFY_GRIPPER_CLOSE_DURATION_SEC = 1.5
+VERIFY_GRIPPER_OPEN_DURATION_SEC = 1.0
+VERIFY_LIFT_DURATION_SEC = 1.5
 REQUIRED_VERIFICATION_PASSES = 3
 
 
@@ -148,23 +149,31 @@ def calibrate_one_sample(
     existing_local = target["residual_local"].copy()
     existing_z_offset = float(target["resolved_grasp_z_residual_m"])
     start_joints = np.asarray(arm.joints(), dtype=float)
-    (
-        prealign_joints,
-        prealign_delta_deg,
-        joints_stages,
-        deltas,
-    ) = multi.plan_fixed_pose_stages_from_folded_pose(
-        arm,
-        target["xyz_stages"],
-        start_joints,
-        calibration["pitch_rad"],
-        calibration["roll_rad"],
-        # Calibration only uses the +80/+30 mm poses to validate that IK
-        # exists; it moves directly from prealign to the checked grasp pose.
-        # Let the arm's real joint limits, rather than the conservative
-        # first-approach delta guard, define the maximum reachable motion.
-        bypass_high_delta_guard=True,
-    )
+    try:
+        (
+            prealign_joints,
+            prealign_delta_deg,
+            joints_stages,
+            deltas,
+        ) = multi.plan_fixed_pose_stages_from_folded_pose(
+            arm,
+            target["xyz_stages"],
+            start_joints,
+            calibration["pitch_rad"],
+            calibration["roll_rad"],
+            # Calibration only uses the +80/+30 mm poses to validate that IK
+            # exists; it moves directly from prealign to the checked grasp
+            # pose. Let the arm's real joint limits, rather than the
+            # conservative first-approach delta guard, define the maximum
+            # reachable motion.
+            bypass_high_delta_guard=True,
+        )
+    except (ValueError, RuntimeError) as error:
+        # Nothing has moved: still at the view. A cell the arm cannot reach
+        # (e.g. the image edge past joint1's limit at -130) is skipped.
+        print(f"[도달 불가] {grid_slot}번 ({grid_label}): {error}")
+        print("이 칸은 건너뜁니다. 화면 안쪽의 다른 칸을 선택하세요.")
+        return False, False
     multi.print_plan(
         target,
         commanded_offset_deg,
@@ -193,14 +202,25 @@ def calibrate_one_sample(
         )
         return False, True
 
-    grasp_joints = common.solve_pose(
-        arm,
-        common.make_xyz(calibration, baseline_world_xy, existing_z_offset),
-        prealign_joints,
-        calibration["pitch_rad"],
-        calibration["roll_rad"],
-    )
-    grasp_joints = arm.check_limits(grasp_joints, prealign_joints)
+    try:
+        grasp_joints = common.solve_pose(
+            arm,
+            common.make_xyz(calibration, baseline_world_xy, existing_z_offset),
+            prealign_joints,
+            calibration["pitch_rad"],
+            calibration["roll_rad"],
+        )
+        grasp_joints = arm.check_limits(grasp_joints, prealign_joints)
+    except (ValueError, RuntimeError) as error:
+        print(f"[도달 불가] {grid_slot}번 파지 자세: {error}")
+        print("스캔 자세로 돌아갑니다. 다른 칸을 선택하세요.")
+        arm.move_joints(
+            view_joints,
+            duration=common.angle_move_duration(
+                np.degrees(prealign_joints[0] - view_joints[0])
+            ),
+        )
+        return False, False
     arm.move_joints(
         grasp_joints,
         duration=common.calibration_duration(
@@ -291,13 +311,18 @@ def calibrate_one_sample(
         if not inside:
             print("[이동 금지] 후보점이 9점 로봇 보정 영역 밖입니다.")
             continue
-        candidate_joints = common.solve_pose(
-            arm,
-            common.make_xyz(calibration, candidate_xy, candidate_z),
-            current_joints,
-            calibration["pitch_rad"],
-            calibration["roll_rad"],
-        )
+        try:
+            candidate_joints = common.solve_pose(
+                arm,
+                common.make_xyz(calibration, candidate_xy, candidate_z),
+                current_joints,
+                calibration["pitch_rad"],
+                calibration["roll_rad"],
+            )
+            candidate_joints = arm.check_limits(candidate_joints, current_joints)
+        except (ValueError, RuntimeError) as error:
+            print(f"[이동 금지] 관절 한계: {error}")
+            continue
         _delta, max_delta, total_delta = common.joint_change(
             candidate_joints, current_joints
         )
@@ -356,37 +381,42 @@ def verify_saved_grid(
     world_xy = target["world_target_xy"].copy()
     z_offset = float(target["resolved_grasp_z_residual_m"])
     start_joints = np.asarray(arm.joints(), dtype=float)
-    (
-        prealign_joints,
-        prealign_delta_deg,
-        _joints_stages,
-        _deltas,
-    ) = multi.plan_fixed_pose_stages_from_folded_pose(
-        arm,
-        target["xyz_stages"],
-        start_joints,
-        calibration["pitch_rad"],
-        calibration["roll_rad"],
-        bypass_high_delta_guard=True,
-    )
-    grasp_joints = common.solve_pose(
-        arm,
-        common.make_xyz(calibration, world_xy, z_offset),
-        prealign_joints,
-        calibration["pitch_rad"],
-        calibration["roll_rad"],
-    )
-    grasp_joints = arm.check_limits(grasp_joints, prealign_joints)
-    lift_joints = common.solve_pose(
-        arm,
-        common.make_xyz(
-            calibration, world_xy, z_offset + VERIFY_LIFT_M
-        ),
-        grasp_joints,
-        calibration["pitch_rad"],
-        calibration["roll_rad"],
-    )
-    lift_joints = arm.check_limits(lift_joints, grasp_joints)
+    try:  # everything is planned before the first move
+        (
+            prealign_joints,
+            prealign_delta_deg,
+            _joints_stages,
+            _deltas,
+        ) = multi.plan_fixed_pose_stages_from_folded_pose(
+            arm,
+            target["xyz_stages"],
+            start_joints,
+            calibration["pitch_rad"],
+            calibration["roll_rad"],
+            bypass_high_delta_guard=True,
+        )
+        grasp_joints = common.solve_pose(
+            arm,
+            common.make_xyz(calibration, world_xy, z_offset),
+            prealign_joints,
+            calibration["pitch_rad"],
+            calibration["roll_rad"],
+        )
+        grasp_joints = arm.check_limits(grasp_joints, prealign_joints)
+        lift_joints = common.solve_pose(
+            arm,
+            common.make_xyz(
+                calibration, world_xy, z_offset + VERIFY_LIFT_M
+            ),
+            grasp_joints,
+            calibration["pitch_rad"],
+            calibration["roll_rad"],
+        )
+        lift_joints = arm.check_limits(lift_joints, grasp_joints)
+    except (ValueError, RuntimeError) as error:
+        print(f"[도달 불가] 검증 위치: {error}")
+        print("호박을 화면 안쪽으로 옮겨 다시 검증하세요.")
+        return False, False
 
     print("검증 호박 위치 확정 후 수확방향 사전정렬 자세로 자동 이동합니다.")
     arm.move_joints(
@@ -450,7 +480,7 @@ def main():
             return
         angle_key = int(round(angle))
 
-        arm = OmxFollower().connect()
+        arm = common.connect_calibration_arm()
         arm.ready(duration=common.calibration_duration(common.READY_DURATION_SEC))
         camera_joints = calibration["camera_joints"]
         arm.move_joints(

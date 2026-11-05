@@ -22,9 +22,9 @@ def trapezoid_points(delta_deg, hz=100.0):
 
 @pytest.mark.parametrize(
     ("delta_deg", "seconds"),
-    # joint1 250 / 70: 326.3 deg/s, 1427 deg/s^2 (230 / 50: 0.35 / 0.70 / 0.77 /
-    # 0.11 s; 200 / 40 phase: 0.39 / 0.78 / 0.86 / 0.14 s)
-    [(30, 0.30), (-120, 0.60), (-140, 0.66), (3, 0.10)],
+    # joint1 250 / 50: 326.3 deg/s, 1019 deg/s^2 (250 / 70 rang joints 2-4:
+    # 0.30 / 0.60 / 0.66 s; 200 / 40 phase: 0.39 / 0.78 / 0.86 / 0.14 s)
+    [(30, 0.35), (-120, 0.69), (-140, 0.75), (3, 0.11)],
 )
 def test_scan_view_trapezoid_time_limits_and_exact_end(delta_deg, seconds):
     points, q1 = trapezoid_points(delta_deg)
@@ -92,7 +92,7 @@ def record_trapezoid(monkeypatch, arm):
 
 
 SCAN_V = round(speed.SCAN_TRAPEZOID_SPEED_DPS, 1)   # 326.3 deg/s
-SCAN_A = round(speed.SCAN_TRAPEZOID_ACCEL_DPS2)     # 1427 deg/s^2
+SCAN_A = round(speed.SCAN_TRAPEZOID_ACCEL_DPS2)     # 1019 deg/s^2
 
 
 @pytest.mark.parametrize(("commanded", "delta"), [
@@ -677,9 +677,9 @@ def test_grasp_check_unreadable_carries_on_as_holding(monkeypatch):
 
 
 @pytest.mark.parametrize(("seen", "views"), [
-    (-140, [-140, -110, -80, -50]),
-    (-110, [-140, -110, -80, -50]),
-    (-50, [-50, -80, -110, -140]),   # starts from the nearer end
+    (-130, [-130, -100, -70]),
+    (-100, [-130, -100, -70]),
+    (-70, [-70, -100, -130]),   # starts from the nearer end
     (70, [70, 100, 130]),
     (130, [130, 100, 70]),
 ])

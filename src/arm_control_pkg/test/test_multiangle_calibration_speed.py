@@ -14,23 +14,21 @@ from arm_control_pkg.pumpkin_harvest.tools import (
 )
 
 
-def test_calibration_duration_is_twice_as_fast():
-    assert adjust.CALIBRATION_SPEED_MULTIPLIER == pytest.approx(2.0)
-    assert adjust.calibration_duration(12.0) == pytest.approx(6.0)
-    assert adjust.calibration_duration(3.0) == pytest.approx(1.5)
+def test_calibration_duration_is_six_times_as_fast():
+    assert adjust.CALIBRATION_SPEED_MULTIPLIER == pytest.approx(6.0)
+    assert adjust.calibration_duration(12.0) == pytest.approx(2.0)
+    assert adjust.calibration_duration(3.0) == pytest.approx(0.5)
 
 
 def test_camera_angle_moves_are_four_times_original_speed(monkeypatch):
     monkeypatch.setattr(adjust.multi, "movement_duration", lambda _angle: 24.0)
-    assert adjust.ANGLE_MOVE_SPEED_MULTIPLIER == pytest.approx(4.0)
-    assert adjust.angle_move_duration(120.0) == pytest.approx(6.0)
+    assert adjust.ANGLE_MOVE_SPEED_MULTIPLIER == pytest.approx(8.0)
+    assert adjust.angle_move_duration(120.0) == pytest.approx(3.0)
 
 
 def test_calibration_angles_match_competition_scan(monkeypatch):
-    assert adjust.CALIBRATION_OFFSETS_DEG == (
-        -140, -110, -80, -50, 70, 100, 130
-    )
-    answers = iter(["0", "70"])
+    assert adjust.CALIBRATION_OFFSETS_DEG == (-130, -100, -70, 70, 100, 130)
+    answers = iter(["0", "-140", "70"])  # old right view -140: refused too
     monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
     assert adjust.ask_calibration_offset() == pytest.approx(70.0)
 
@@ -177,3 +175,52 @@ def test_save_residual_replaces_only_same_grid_slot(tmp_path, monkeypatch):
     samples = {item["grid_slot"]: item for item in record["samples"]}
     assert samples[1]["grasp_z_residual_m"] == pytest.approx(-0.004)
     assert samples[9]["grasp_z_residual_m"] == pytest.approx(0.006)
+
+
+def test_grid_tool_skips_an_unreachable_cell_instead_of_exiting(monkeypatch):
+    import numpy as np
+    from arm_control_pkg.pumpkin_harvest.tools import (
+        pumpkin_multiangle_xyz_grid_adjust as grid,
+    )
+
+    moves = []
+
+    class Arm:
+        def joints(self):
+            return np.zeros(5)
+
+        def move_joints(self, q, duration=None):
+            moves.append(q)
+
+    monkeypatch.setattr(grid, "select_one", lambda *_a, **_k: (10.0, 10.0))
+    monkeypatch.setattr(grid.common, "grid_slot_for_pixel",
+                        lambda *_a: (1, "왼쪽 위"))
+    monkeypatch.setattr(grid.multi, "build_rotated_target", lambda *_a: {
+        "world_target_xy": np.zeros(2), "residual_local": np.zeros(2),
+        "resolved_grasp_z_residual_m": 0.0, "xyz_stages": []})
+
+    def unreachable(*_a, **_k):
+        raise ValueError("joint1 안전 한계 ±145도 밖")
+
+    monkeypatch.setattr(grid.multi, "plan_fixed_pose_stages_from_folded_pose",
+                        unreachable)
+    saved, stop = grid.calibrate_one_sample(
+        Arm(), None, {"image_points": None, "pitch_rad": 0.0, "roll_rad": 0.0},
+        {}, -130.0, -130.0, np.zeros(5))
+    assert (saved, stop) == (False, False)  # next cell, session goes on
+    assert moves == []                      # nothing moved: still at the view
+
+
+def test_calibration_arm_runs_the_arm_joints_on_the_faster_profile(monkeypatch):
+    calls = []
+
+    class Arm:
+        def connect(self):
+            return self
+
+        def set_profile(self, velocity, acceleration, joints=None):
+            calls.append((velocity, acceleration, tuple(joints)))
+
+    monkeypatch.setattr(adjust, "OmxFollower", Arm)
+    adjust.connect_calibration_arm()
+    assert calls == [(130, 23, ("joint1", "joint2", "joint3", "joint4", "joint5"))]

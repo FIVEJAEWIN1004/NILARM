@@ -20,9 +20,10 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-from omx_f import OmxFollower
+from omx_f import JOINT_IDS, OmxFollower
 from .. import pumpkin_detected_approach_validation as base
 from .. import pumpkin_multiangle_approach_validation as multi
+from .. import pumpkin_auto_scan_count_orange_harvest as scan
 
 
 DEFAULT_STEP_M = 0.005
@@ -30,13 +31,19 @@ SMALL_STEP_M = 0.002
 Z_STEP_M = 0.002
 MAX_TOTAL_JOG_M = 0.030
 MAX_TOTAL_Z_JOG_M = 0.030
-CALIBRATION_SPEED_MULTIPLIER = 2.0
-ANGLE_MOVE_SPEED_MULTIPLIER = 4.0
+# 3x / 2x faster again (was 2.0 / 4.0) on CALIBRATION_PROFILE: the grasp move
+# 20 s -> 3.3 s, a 30 deg view step 1.5 -> 0.75 s, a jog 1.5 -> 0.5 s.
+CALIBRATION_SPEED_MULTIPLIER = 6.0
+ANGLE_MOVE_SPEED_MULTIPLIER = 8.0
+# Servo profile for the arm joints while calibrating (the driver default
+# 30 / 10 = 41 deg/s could not follow): the harvest's verified 130 / 23.
+CALIBRATION_PROFILE = (130, 23)
 READY_DURATION_SEC = 5.0
 JOG_DURATION_SEC = 3.0
 MAX_JOG_SINGLE_JOINT_DEG = 12.0
 MAX_JOG_TOTAL_JOINT_DEG = 30.0
-CALIBRATION_OFFSETS_DEG = (-140, -110, -80, -50, 70, 100, 130)
+# The angles the harvest scan actually uses (one list, never a copy).
+CALIBRATION_OFFSETS_DEG = scan.SCAN_OFFSETS_DEG
 GRID_LABELS = (
     "왼쪽 위", "중앙 위", "오른쪽 위",
     "왼쪽 중앙", "화면 중앙", "오른쪽 중앙",
@@ -45,7 +52,7 @@ GRID_LABELS = (
 
 
 def ask_calibration_offset():
-    """Ask for one of the seven angles used by the competition scan."""
+    """Ask for one of the angles used by the competition scan."""
     allowed = ", ".join(f"{value:+d}" for value in CALIBRATION_OFFSETS_DEG)
     print("\n보정할 최종 스캔 offset을 입력하세요.")
     print(f"입력 가능: {allowed}")
@@ -59,9 +66,16 @@ def ask_calibration_offset():
             print("각도를 정수로 입력하세요.")
             continue
         if value not in CALIBRATION_OFFSETS_DEG:
-            print("최종 스캔에 사용하는 7개 각도 중 하나를 입력하세요.")
+            print(f"최종 스캔에 사용하는 각도({allowed}) 중 하나를 입력하세요.")
             continue
         return float(value)
+
+
+def connect_calibration_arm():
+    """Connect and give the arm joints CALIBRATION_PROFILE (not the gripper)."""
+    arm = OmxFollower().connect()
+    arm.set_profile(*CALIBRATION_PROFILE, joints=list(JOINT_IDS))
+    return arm
 
 
 def calibration_duration(normal_duration_sec):
@@ -328,7 +342,7 @@ def legacy_single_sample_main():
         print("이 프로그램은 촬영각 하나의 XYZ 잔여오차를 측정합니다.")
         print("그리퍼는 작동하지 않습니다. 확인 후 실제 파지 높이까지 접근합니다.")
         print("OMX 로봇팔에 연결합니다.")
-        arm = OmxFollower().connect()
+        arm = connect_calibration_arm()
         print("촬영각 이동·중앙 복귀 속도: 원래 대비 4.0배")
         print("접근·XYZ 미세조정 속도: 원래 대비 2.0배")
         arm.ready(duration=calibration_duration(READY_DURATION_SEC))

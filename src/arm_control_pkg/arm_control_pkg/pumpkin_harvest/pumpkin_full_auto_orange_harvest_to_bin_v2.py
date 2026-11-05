@@ -402,7 +402,8 @@ def wait_until_arm_settled(
     """Return early on stable feedback, falling back to the original timeout.
 
     position_joint_indices limits the position check to those joints (None =
-    all); the velocity check always covers every joint.
+    all); the velocity check always covers every joint, against
+    velocity_tolerance_dps (one value, or one per joint).
     velocity_baseline_sec > 0: velocity is taken against the newest sample at
     least that old, so a fast sample period does not turn one encoder tick of
     jitter into a large speed (0 = against the previous sample).
@@ -435,13 +436,13 @@ def wait_until_arm_settled(
         baseline = [(t, q) for t, q in history
                     if now - t >= float(velocity_baseline_sec)]
         if not baseline:
-            velocity = np.inf
+            velocity_ok = False
         else:
             previous_time, previous = baseline[-1]
             dt = max(now - float(previous_time), 1e-6)
-            velocity = float(
-                np.max(np.abs(np.degrees(current - previous))) / dt
-            )
+            velocity = np.abs(np.degrees(current - previous)) / dt
+            velocity_ok = bool(np.all(
+                velocity <= np.asarray(velocity_tolerance_dps, dtype=float)))
         position_diff = current - target
         if position_joint_indices is not None:
             position_diff = position_diff[list(position_joint_indices)]
@@ -450,7 +451,7 @@ def wait_until_arm_settled(
         stable = (
             elapsed >= float(min_settle_sec)
             and position_error <= float(position_tolerance_deg)
-            and velocity <= float(velocity_tolerance_dps)
+            and velocity_ok
         )
         if stable:
             if stable_since is None:

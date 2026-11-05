@@ -279,3 +279,25 @@ def test_scan_settle_still_waits_for_real_motion(monkeypatch):
         stable_window_sec=0.10, sample_period_sec=0.03,
         velocity_baseline_sec=0.15)
     assert clock.now >= 0.9  # not before the creep (30 x 0.03 s) has ended
+
+
+def test_scan_settle_lets_joints_2_to_5_ring_slowly_but_not_joint1(monkeypatch):
+    clock = install_clock(monkeypatch)
+    target = np.zeros(5)
+    # joint3 ringing 0.3 deg at 2 Hz: ~1-2 deg/s over the 0.15 s baseline
+    def swing(i):
+        return 0.3 * np.sin(2 * np.pi * i * 0.03 / 0.5)
+    ring = [target + np.radians([0, 0, swing(i), 0, 0]) for i in range(60)]
+    tolerances = speed.scan_settle_velocity_tolerances()
+    assert tolerances == (1.0, 3.0, 3.0, 3.0, 3.0)
+    kwargs = dict(min_settle_sec=0.10, max_settle_sec=1.0,
+                  position_tolerance_deg=1.0, stable_window_sec=0.10,
+                  sample_period_sec=0.03, velocity_baseline_sec=0.15,
+                  position_joint_indices=(0,))
+    assert harvest.wait_until_arm_settled(
+        FeedbackArm(ring), target, velocity_tolerance_dps=tolerances, **kwargs)
+    assert clock.now < 0.35
+    clock.now = 0.0  # the same ringing on joint1 (1 deg/s): waits it out
+    joint1 = [np.radians([swing(i), 0, 0, 0, 0]) for i in range(60)]
+    assert not harvest.wait_until_arm_settled(
+        FeedbackArm(joint1), target, velocity_tolerance_dps=tolerances, **kwargs)

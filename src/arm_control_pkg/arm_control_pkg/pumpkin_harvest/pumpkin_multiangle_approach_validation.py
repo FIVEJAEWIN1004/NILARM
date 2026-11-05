@@ -28,7 +28,9 @@ from omx_f import OmxFollower
 from . import pumpkin_detected_approach_validation as base
 
 
-ALLOWED_OFFSETS_DEG = (-140, -110, -80, -50, -20, 0, 10, 40, 70, 100, 130, 140)
+# -130 / -100 / -70 added for the new right-side scan views (calibrate them).
+ALLOWED_OFFSETS_DEG = (
+    -140, -130, -110, -100, -80, -70, -50, -20, 0, 10, 40, 70, 100, 130, 140)
 RECOMMENDED_VALIDATION_OFFSETS_DEG = (-140, -80, 70, 140)
 JOINT1_SAFE_LIMIT_DEG = 145.0
 

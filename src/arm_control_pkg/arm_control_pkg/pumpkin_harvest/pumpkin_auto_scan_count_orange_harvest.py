@@ -32,7 +32,9 @@ from . import pumpkin_orange_auto_grasp_validation as grasp
 
 # Competition scan views.  Keep ALLOWED_OFFSETS_DEG unchanged so calibration
 # and manual validation can still address every previously measured angle.
-SCAN_OFFSETS_DEG = (-140, -110, -80, -50, 70, 100, 130)
+# Right side (minus) -130 / -100 / -70 (was -140 / -110 / -80 / -50); the left
+# side (plus) is unchanged. Every view needs its per-angle XY calibration.
+SCAN_OFFSETS_DEG = (-130, -100, -70, 70, 100, 130)
 # v5/v4 replace this scan-only timing function without changing harvest
 # pre-alignment or folded transport rotation timing.
 scan_movement_duration = multi.movement_duration
@@ -350,7 +352,7 @@ def grasp_missed(arm) -> bool:
 
 def rescan_offsets(seen_deg):
     """The scan views on the side that saw the pumpkin (plus: 70/100/130,
-    minus: -140/-110/-80/-50), from the end nearer to seen_deg."""
+    minus: -130/-100/-70), from the end nearer to seen_deg."""
     side = [a for a in SCAN_OFFSETS_DEG if (a > 0) == (seen_deg > 0)]
     if abs(side[-1] - seen_deg) < abs(side[0] - seen_deg):
         side.reverse()

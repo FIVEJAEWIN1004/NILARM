@@ -174,8 +174,8 @@ def fake_track(x, y):
         green_ratio=0.0,
         confidence=0.9,
         image_margin_px=50.0,
-        commanded_offset_deg=-140.0,
-        measured_offset_deg=-140.0,
+        commanded_offset_deg=float(scan.SCAN_OFFSETS_DEG[0]),
+        measured_offset_deg=float(scan.SCAN_OFFSETS_DEG[0]),
     )
     return scan.ViewTrack(x=x, y=y, detections=[detection])
 
@@ -216,7 +216,7 @@ def install_fake_hardware(monkeypatch, events, pumpkins):
     monkeypatch.setattr(scan, "normalized_gripper_value", lambda _arm: 0.3)
 
     def observe(_model, cap, *_args):
-        first_view = _args[-2] == -140.0
+        first_view = _args[-2] == float(scan.SCAN_OFFSETS_DEG[0])
         tracks = [fake_track(x, y) for x, y in pumpkins] if first_view else []
         return tracks, cap
 

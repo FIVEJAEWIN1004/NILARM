@@ -101,7 +101,8 @@ MOTION_LOADS = {
 # 57 rpm at 12 V (Velocity Limit 265). Scan settle timeouts -> lower the
 # acceleration (50); trip -> MOTION_VELOCITY / MOTION_ACCEL.
 SCAN_JOINT1_VELOCITY = 250
-SCAN_JOINT1_ACCEL = 70
+# 70 ran 0.30 s steps but rang joints 2-4: settles 0.65-1.0 s (two timeouts).
+SCAN_JOINT1_ACCEL = 50
 # Frames per scan view (scan's 5 / 3 / 4): a pumpkin counts at a view when
 # SCAN_MIN_VIEW_HITS of SCAN_FRAMES agree (still a majority; the views and
 # the cross-view merge still filter it), after SCAN_FLUSH_FRAMES stale ones
@@ -183,9 +184,9 @@ ENABLE_SKIP_HIGH_APPROACH = True
 # descent from +80 mm stays 1x), the first one like the rest.
 SPLIT_HOVER_TRAVEL_FROM_DESCENT = True
 # Height of that stop (and of the grasp-miss rise) above the grasp: the
-# descent starts here. Was 80 mm; pumpkins are 20 mm tall. Above the 40 mm
-# lift via (LIFT_TO_FOLD_VIA_CLEARANCE_M).
-APPROACH_HEIGHT_M = 0.050
+# descent starts here. Was 80 mm, then 50 mm; pumpkins are 20 mm tall. Above
+# the 40 mm lift via (LIFT_TO_FOLD_VIA_CLEARANCE_M).
+APPROACH_HEIGHT_M = 0.060
 # The moves to the next pumpkin (the joint1 rotation, +80 mm above it) and
 # the open-gripper rise back to bin hover are trapezoids at the load phase's
 # servo profile, not quintics (which peak at 1.875x their average): the same
@@ -243,6 +244,10 @@ SCAN_SETTLE_SAMPLE_PERIOD_SEC = 0.03
 SCAN_SETTLE_VELOCITY_BASELINE_SEC = 0.15
 SCAN_SETTLE_STABLE_WINDOW_SEC = 0.10
 SCAN_SETTLE_VELOCITY_TOLERANCE_DPS = 1.0
+# Joints 2-4 (and the wrist) may still ring this fast at a view: 3 deg/s is
+# 0.1 deg per 30 fps frame, nothing in the image; joint1 (the scan geometry)
+# keeps 1 deg/s.
+SCAN_SETTLE_OTHER_VELOCITY_TOLERANCE_DPS = 3.0
 # Position is checked on joint1 only: field logs showed joint3 holding a
 # constant ~2.3 deg sag at every view (also present when calibrated), which
 # kept every view at the 1.0 s timeout. Joint1 is what the scan geometry
@@ -506,6 +511,13 @@ def settle_after_arm_move(
     )
 
 
+def scan_settle_velocity_tolerances() -> tuple[float, ...]:
+    """Per joint: joint1 SCAN_SETTLE_VELOCITY_TOLERANCE_DPS, the rest
+    SCAN_SETTLE_OTHER_VELOCITY_TOLERANCE_DPS."""
+    return (SCAN_SETTLE_VELOCITY_TOLERANCE_DPS,) + (
+        SCAN_SETTLE_OTHER_VELOCITY_TOLERANCE_DPS,) * 4
+
+
 def settle_after_scan_move(
     arm,
     target_joints,
@@ -522,7 +534,7 @@ def settle_after_scan_move(
         min_settle_sec=ARM_SETTLE_MIN_SEC,
         max_settle_sec=max_settle_sec,
         position_tolerance_deg=SCAN_SETTLE_POSITION_TOLERANCE_DEG,
-        velocity_tolerance_dps=SCAN_SETTLE_VELOCITY_TOLERANCE_DPS,
+        velocity_tolerance_dps=scan_settle_velocity_tolerances(),
         stable_window_sec=SCAN_SETTLE_STABLE_WINDOW_SEC,
         sample_period_sec=SCAN_SETTLE_SAMPLE_PERIOD_SEC,
         velocity_baseline_sec=SCAN_SETTLE_VELOCITY_BASELINE_SEC,
@@ -707,7 +719,7 @@ def post_scan_return_rotation_duration(delta_deg: float) -> float:
 
 
 def is_scan_crossing(commanded_deg, delta_deg) -> bool:
-    """The move into the first positive view from a negative one (-50 -> +70)."""
+    """The move into the first positive view from a negative one (-70 -> +70)."""
     if commanded_deg is None or delta_deg is None:
         return False
     return commanded_deg > 0.0 > commanded_deg - delta_deg
