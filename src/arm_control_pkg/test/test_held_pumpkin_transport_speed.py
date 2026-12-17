@@ -441,7 +441,8 @@ def test_last_pumpkin_cleanup_uses_safe_dedicated_sequence(
     assert 5.7735 * center_delta / center_s**2 <= SERVO_PROFILE_ACCEL_DPS2
 
 
-def test_park_keeps_omx_park_and_times_only_the_fold():
+def test_park_keeps_omx_park_and_times_only_the_fold(monkeypatch):
+    monkeypatch.setattr(speed, "FINAL_PARK_LOAD", None)  # the slow park's timing
     camera = np.radians([-3.6, -51.94, 31.55, 70.22, -12.39])
     arm = RecordingArm(camera)
     speed._last_pumpkin_cleanup_completed = True
@@ -468,6 +469,7 @@ def test_direct_last_fold_to_park_uses_actual_fold_feedback(monkeypatch):
     monkeypatch.setattr(speed, "DIRECT_LAST_HOVER_TO_PARK", False)
     monkeypatch.setattr(speed, "DIRECT_LAST_FOLD_TO_PARK", True)
     monkeypatch.setattr(speed, "departure_signal_gate", lambda: None)
+    monkeypatch.setattr(speed, "FINAL_PARK_LOAD", None)  # the slow park's timing
     arm = FeedbackArm(hover)
 
     speed.deposit_open_then_rise(
@@ -707,9 +709,13 @@ def test_held_transport_is_profile_trapezoids_through_the_same_waypoints(
     assert len(arm.streamed) == 4 and arm.moves == []
     assert transport._held_at_bin_drop
 
-    # first pumpkin: the pre-scan waits at hover -> v2's own moves
+    # first pumpkin: the same trapezoid path, but it stops at hover (the
+    # pre-scan waits there; the deposit descends after it)
     monkeypatch.setattr(speed, "wait_at_hover_before_first_drop", lambda: True)
-    assert not speed.trapezoid_held_transport(arm, prealign, stages)
+    arm.streamed.clear()
+    assert speed.trapezoid_held_transport(arm, prealign, stages)
+    np.testing.assert_allclose(arm.streamed[-1], hover)
+    assert transport._held_at_bin_hover
 
 
 
@@ -761,6 +767,7 @@ def test_map_aware_fold_skip_checks_the_held_pumpkin_against_the_field(
 
 @pytest.mark.parametrize(("joint1_deg", "moves"), [(-80.0, 3), (100.0, 4)])
 def test_fold_skip_only_on_the_minus_side(monkeypatch, joint1_deg, moves):
+    monkeypatch.setattr(speed, "MINUS_SIDE_SHORTCUTS", True)  # shortcut mode
     install_taught_bin(monkeypatch)
     stages = [deg_joints(joint1_deg, 10 * k, 0, 0, 0) for k in (3, 2, 1, 0)]
     prealign = deg_joints(joint1_deg, 40, 0, 0, 0)
@@ -800,3 +807,419 @@ def test_final_park_runs_slow_on_its_own_profile():
     assert [e[0] for e in events] == ["load", "park"]
     assert events[0] == ("load", "park")
     assert speed.MOTION_LOADS["park"][0] == 1.0  # planned time, no speedup
+
+
+def test_final_park_after_the_last_pumpkin_is_a_fast_trapezoid(monkeypatch):
+    events = []
+
+    class Arm(RecordingArm):
+        def set_load(self, load):
+            events.append(("load", load))
+
+        def gripper(self, value, duration=None, stall_guard=True, wait=True):
+            events.append(("gripper", value, duration, wait))
+
+        def park(self, duration):
+            events.append(("park", duration))
+
+    monkeypatch.setattr(speed, "move_on_profile",
+                        lambda arm, q, d, label: events.append(("trapezoid", label)))
+    monkeypatch.setattr(speed, "_last_pumpkin_cleanup_completed", True)
+    speed.park_at_target_speed(Arm(deg_joints(179.0, -15.4, -21.5, 98.4, 78.5)))
+    assert events == [("load", speed.FINAL_PARK_LOAD),
+                      ("gripper", speed.scan.omx_robot.GRIPPER_PARK,  # closes
+                       speed.FINAL_PARK_GRIPPER_SEC, False),         # during the fold
+                      ("trapezoid", "마지막 PARK")]
+    assert not speed._last_pumpkin_cleanup_completed  # reset for the next run
+
+
+# --- plus side: the held pumpkin swings back over Pinky 30 mm higher ---------
+
+@pytest.fixture(autouse=True)
+def no_taught_plus_mid(monkeypatch, tmp_path):
+    """The field's taught mid pose file must not steer these tests."""
+    monkeypatch.setattr(speed, "PLUS_MID_POSE_PATH", tmp_path / "no_plus_mid.json")
+
+
+def test_raised_pose_lifts_the_tool_straight_up_with_the_same_pitch():
+    import json
+    import types
+    kinematics = pytest.importorskip("omx_f.kinematics")
+    kin = kinematics.Kinematics()
+    hover = np.asarray(json.loads(transport.BIN_POSE_PATH.read_text())
+                       ["hover"]["joints_rad"], dtype=float)
+    q = speed.raised_pose(types.SimpleNamespace(kin=kin), hover, 0.015)
+    a, b = kin.forward(hover), kin.forward(q)
+    assert b[2] - a[2] == pytest.approx(0.015, abs=5e-4)
+    assert np.hypot(*(b[:2] - a[:2])) < 1e-3
+    assert kin.tool_pitch(q) == pytest.approx(kin.tool_pitch(hover), abs=1e-3)
+    assert q[0] == hover[0] and q[4] == hover[4]
+
+
+def test_raised_hover_30mm_flattens_the_wrist_only_as_needed():
+    import json
+    import types
+    kinematics = pytest.importorskip("omx_f.kinematics")
+    kin = kinematics.Kinematics()
+    hover = np.asarray(json.loads(transport.BIN_POSE_PATH.read_text())
+                       ["hover"]["joints_rad"], dtype=float)
+    q = speed.raised_pose(types.SimpleNamespace(kin=kin), hover, 0.030)
+    assert q is not None  # same pitch reaches only ~20 mm here
+    a, b = kin.forward(hover), kin.forward(q)
+    assert b[2] - a[2] == pytest.approx(0.030, abs=5e-4)
+    assert np.hypot(*(b[:2] - a[:2])) < 1e-3
+    flatter = np.degrees(kin.tool_pitch(hover) - kin.tool_pitch(q))
+    assert 0.0 < flatter <= 30.0 + 1e-6
+    assert np.max(np.abs(np.degrees(q - hover))) <= speed.RAISE_MAX_JOINT_CHANGE_DEG
+
+
+@pytest.mark.parametrize("slow", [False, True])
+@pytest.mark.parametrize("joint1_deg", [100.0, -80.0])
+def test_plus_side_held_return_passes_raised_fold_and_hover(
+        monkeypatch, slow, joint1_deg):
+    hover, _folded, _camera = install_taught_bin(monkeypatch)
+    drop = transport._BIN_DROP_JOINTS
+    stages = [deg_joints(joint1_deg, 10 * k, 0, 0, 0) for k in (3, 2, 1, 0)]
+    prealign = deg_joints(joint1_deg, 40, 0, 0, 0)
+    monkeypatch.setattr(speed, "wait_at_hover_before_first_drop", None)
+    monkeypatch.setattr(speed, "held_path_is_clear", lambda *_a: False)
+    monkeypatch.setattr(speed, "raised_pose", lambda _arm, q, dz: np.asarray(q) + dz)
+    monkeypatch.setattr(transport, "_slow_load", slow)
+    arm = RecordingArm(stages[3])
+    record_profile_moves(monkeypatch, arm)
+
+    assert speed.trapezoid_held_transport(arm, prealign, stages)
+    up = speed.PLUS_SIDE_HELD_RAISE_M
+    plus = joint1_deg > 0
+    want = [prealign + up, hover + up] if plus else [prealign, hover]
+    want = want + ([hover] if slow and plus else [] if slow else [drop])
+    for got, expected in zip(arm.streamed[1:], want):
+        np.testing.assert_allclose(got, expected)
+    assert len(arm.streamed) == 1 + len(want)
+
+
+@pytest.mark.parametrize("joint1_deg", [100.0, -80.0])
+def test_hover_to_drop_runs_at_half_speed_both_sides(monkeypatch, joint1_deg):
+    install_taught_bin(monkeypatch)
+    stages = [deg_joints(joint1_deg, 10 * k, 0, 0, 0) for k in (3, 2, 1, 0)]
+    prealign = deg_joints(joint1_deg, 40, 0, 0, 0)
+    monkeypatch.setattr(speed, "wait_at_hover_before_first_drop", None)
+    monkeypatch.setattr(speed, "held_path_is_clear", lambda *_a: False)
+    monkeypatch.setattr(speed, "raised_pose", lambda _arm, q, dz: np.asarray(q) + dz)
+    monkeypatch.setattr(transport, "_slow_load", False)
+    loads = []
+    monkeypatch.setattr(transport, "set_motion_load", lambda _arm, load: loads.append(load))
+    labels = []
+    monkeypatch.setattr(speed, "move_on_profile",
+                        lambda _arm, _q, _d, label: labels.append((label, list(loads))))
+    arm = RecordingArm(stages[3])
+
+    assert speed.trapezoid_held_transport(arm, prealign, stages)
+    assert labels[-1][0] == "적재함 놓기"
+    assert labels[-1][1][-1] == "held_plus_drop"  # both sides: half speed
+    assert labels[0] == ("+40mm 리프트", ["lift"])  # fast straight up
+    assert all("held_plus_drop" not in load for _label, load in labels[:-1])
+    assert speed.MOTION_LOADS["held_plus_drop"][1:] == (speed.scaled_velocity(132), speed.scaled_accel(40))
+
+
+def test_plus_side_pumpkins_use_the_shifted_bin_poses(monkeypatch):
+    base = (np.full(5, 1.0), np.full(5, 2.0), np.full(5, 3.0))
+    monkeypatch.setattr(transport, "_BIN_HOVER_JOINTS", base[0])
+    monkeypatch.setattr(transport, "_BIN_DROP_JOINTS", base[1])
+    monkeypatch.setattr(transport, "_BIN_SLOW_DROP_JOINTS", base[2])
+    calls = []
+    monkeypatch.setattr(speed, "shifted_pose",
+                        lambda _arm, q, d, **_kw: calls.append(1) or np.asarray(q) + d[1])
+    speed.reset_bin_side_poses()
+    current = lambda: (transport._BIN_HOVER_JOINTS, transport._BIN_DROP_JOINTS,
+                       transport._BIN_SLOW_DROP_JOINTS)
+
+    speed.select_bin_side(None, True)
+    dy = speed.PLUS_SIDE_BIN_SHIFT_M[1]
+    for got, q in zip(current(), base):
+        np.testing.assert_allclose(got, q + dy)
+    speed.select_bin_side(None, False)  # minus side: the taught poses again
+    assert all(got is q for got, q in zip(current(), base))
+    speed.select_bin_side(None, True)
+    assert len(calls) == 3  # IK once, cached
+
+
+def test_plus_side_shift_3cm_reaches_drop_poses_with_a_flatter_wrist():
+    import json
+    import types
+    kinematics = pytest.importorskip("omx_f.kinematics")
+    kin = kinematics.Kinematics()
+    arm = types.SimpleNamespace(kin=kin)
+    data = json.loads(transport.BIN_POSE_PATH.read_text())
+    hover = np.asarray(data["hover"]["joints_rad"], dtype=float)
+    drop = np.asarray(data["drop"]["joints_rad"], dtype=float)
+    drop40 = hover + (drop - hover) * 0.6  # ~40-50 mm above the taught drop
+    for q in (hover, drop40):
+        shifted = speed.shifted_pose(arm, q, speed.PLUS_SIDE_BIN_SHIFT_M,
+                                     pitch_offsets_deg=speed.RAISE_PITCH_OFFSETS_DEG)
+        assert shifted is not None
+        moved = np.asarray(kin.forward(shifted))[:3] - np.asarray(kin.forward(q))[:3]
+        assert np.allclose(moved, speed.PLUS_SIDE_BIN_SHIFT_M, atol=5e-4)
+
+
+@pytest.mark.parametrize("joint1_deg, load", [(100.0, "held_plus"), (-80.0, "held")])
+def test_plus_side_carry_uses_its_own_acceleration(monkeypatch, joint1_deg, load):
+    import io
+    import sys
+    from test_departure_signal_gate import FakeOmx, install_fake_hardware, scan, v5
+
+    events = []
+    install_fake_hardware(monkeypatch, events, [(0.10, 0.10)])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    loads = []
+
+    class SideOmx(FakeOmx):
+        def joints(self):
+            return np.radians([joint1_deg, 0, 0, 0, 0])
+
+        def set_load(self, name):
+            loads.append(name)
+
+    monkeypatch.setattr(scan, "OmxFollower", lambda: SideOmx(events))
+    v5.run_harvest(require_departure_confirmation=False)
+    assert load in loads and ({"held", "held_plus"} - {load}).isdisjoint(loads)
+    assert speed.MOTION_LOADS["held_plus"][2] == speed.PLUS_SIDE_HELD_ACCEL == speed.scaled_accel(
+        175 * speed.PHASE_ACCEL_SCALE * speed.POST_SCAN_SPEED_SCALE)
+
+
+def test_plus_side_mid_pose_is_higher_and_between(monkeypatch):
+    import json
+    import math
+    import types
+    kinematics = pytest.importorskip("omx_f.kinematics")
+    kin = kinematics.Kinematics()
+    arm = types.SimpleNamespace(kin=kin)
+    hover = np.asarray(json.loads(transport.BIN_POSE_PATH.read_text())
+                       ["hover"]["joints_rad"], dtype=float)
+    fold = np.radians([100.0, -51.9, 31.6, 70.2, -12.4])  # field camera fold
+    mid = speed.plus_side_mid_pose(arm, fold, hover)
+    assert mid is not None
+    f, m, h = (np.asarray(kin.forward(q))[:3] for q in (fold, mid, hover))
+    assert m[2] == pytest.approx(max(f[2], h[2]) + speed.PLUS_SIDE_MID_RAISE_M, abs=5e-4)
+    assert math.hypot(*m[:2]) == pytest.approx(min(math.hypot(*f[:2]), math.hypot(*h[:2])), abs=5e-4)
+    # tool azimuth vs joint1 differ by the arm's small side offset
+    assert abs(np.degrees(mid[0] - 0.5 * (fold[0] + hover[0]))) < 3.0
+    # neither leg dips below the lower end pose
+    for a, b in ((fold, mid), (mid, hover)):
+        low = min(kin.forward(a)[2], kin.forward(b)[2])
+        assert min(kin.forward(a + s * (b - a))[2] for s in np.linspace(0, 1, 21)) >= low - 1e-3
+
+
+def test_plus_side_path_goes_through_the_mid_pose(monkeypatch):
+    install_taught_bin(monkeypatch)
+    stages = [deg_joints(100.0, 10 * k, 0, 0, 0) for k in (3, 2, 1, 0)]
+    prealign = deg_joints(100.0, 40, 0, 0, 0)
+    monkeypatch.setattr(speed, "wait_at_hover_before_first_drop", None)
+    monkeypatch.setattr(speed, "held_path_is_clear", lambda *_a: False)
+    monkeypatch.setattr(speed, "raised_pose", lambda _arm, q, dz: np.asarray(q) + dz)
+    monkeypatch.setattr(speed, "plus_side_mid_pose", lambda _arm, f, h: np.full(5, 7.0))
+    monkeypatch.setattr(transport, "_slow_load", False)
+    labels = []
+    monkeypatch.setattr(speed, "move_on_profile", lambda _arm, _q, _d, label: labels.append(label))
+    assert speed.trapezoid_held_transport(RecordingArm(stages[3]), prealign, stages)
+    assert labels == ["+40mm 리프트", "수확 방향 접힘", "플러스 중간 자세",
+                      "적재함 상공 (높임)", "적재함 놓기"]
+
+
+def test_taught_plus_mid_pose_replaces_the_computed_one(monkeypatch, tmp_path):
+    import json
+    path = tmp_path / "pumpkin_plus_mid_pose.json"
+    monkeypatch.setattr(speed, "PLUS_MID_POSE_PATH", path)
+    assert speed.plus_side_mid_pose(object(), np.zeros(5), np.zeros(5)) is None  # no kin
+    path.write_text(json.dumps({"joints_rad": [0.1, 0.2, 0.3, 0.4, 0.5]}))
+    np.testing.assert_allclose(
+        speed.plus_side_mid_pose(object(), np.zeros(5), np.zeros(5)),
+        [0.1, 0.2, 0.3, 0.4, 0.5])
+
+
+@pytest.mark.parametrize("slow", [False, True])
+@pytest.mark.parametrize("joint1_deg", [100.0, -80.0])
+def test_pauses_at_hover_before_going_down(monkeypatch, slow, joint1_deg):
+    install_taught_bin(monkeypatch)
+    stages = [deg_joints(joint1_deg, 10 * k, 0, 0, 0) for k in (3, 2, 1, 0)]
+    prealign = deg_joints(joint1_deg, 40, 0, 0, 0)
+    monkeypatch.setattr(speed, "wait_at_hover_before_first_drop", None)
+    monkeypatch.setattr(speed, "held_path_is_clear", lambda *_a: False)
+    monkeypatch.setattr(speed, "raised_pose", lambda _arm, q, dz: np.asarray(q) + dz)
+    monkeypatch.setattr(speed, "plus_side_mid_pose", lambda *_a: None)
+    monkeypatch.setattr(transport, "_slow_load", slow)
+    steps = []
+    monkeypatch.setattr(speed.time, "sleep", lambda sec: steps.append(("sleep", sec)))
+    monkeypatch.setattr(speed, "move_on_profile", lambda _a, _q, _d, label: steps.append(label))
+    assert speed.trapezoid_held_transport(RecordingArm(stages[3]), prealign, stages)
+    plus = joint1_deg > 0
+    pause = ("sleep", speed.PLUS_SIDE_HOVER_PAUSE_SEC if plus
+             else speed.MINUS_SIDE_HOVER_PAUSE_SEC)
+    hover = "적재함 상공 (높임)" if plus and not slow else "적재함 상공"
+    if slow:
+        assert steps[-2:] == ["적재함 상공", pause]
+    else:
+        assert steps[-3:] == [hover, pause, "적재함 놓기"]
+    assert steps.count(pause) == 1
+
+
+def test_first_pumpkin_is_the_rightmost_in_the_plus70_view(monkeypatch):
+    import types
+    from test_departure_signal_gate import fake_track, scan
+
+    def cluster(x, y, view):
+        track = fake_track(x, y)
+        track.detections[0].commanded_offset_deg = float(view)
+        return scan.PumpkinCluster(x, y, [track.best_detection()])
+
+    left = cluster(0.02, 0.16, 70)    # azimuth ~83 deg: image left
+    right = cluster(0.12, 0.13, 70)   # azimuth ~47 deg: image right
+    other = cluster(-0.10, 0.15, 130)  # nearest the +130 view, not seen at +70
+    arm = types.SimpleNamespace(joints=lambda: np.radians([126.0, 0, 0, 0, 0]))
+    assert speed.first_nearest_in_joint1(arm, [left, other, right])[0] is right
+    # nothing seen at +70: the old rule (nearest the arm's joint1)
+    assert speed.first_nearest_in_joint1(arm, [other, cluster(0.2, -0.1, -60)])[0] is other
+    monkeypatch.setattr(speed, "FIRST_TARGET_VIEW_DEG", None)
+    assert speed.first_nearest_in_joint1(arm, [left, other, right])[0] is other
+
+
+# --- empty-arm travel to +60 mm vs the pumpkins still on the field ----------
+
+def _kin_arm():
+    import types
+    kinematics = pytest.importorskip("omx_f.kinematics")
+    kin = kinematics.Kinematics()
+    return types.SimpleNamespace(kin=kin)
+
+
+def _plus60(arm, xy, seed):
+    import math
+    return np.asarray(arm.kin.inverse((xy[0], xy[1], 0.012 + speed.APPROACH_HEIGHT_M),
+                                      seed, pitch=math.radians(83.0), roll=0.0))
+
+
+def test_path_blocker_flags_a_pumpkin_under_a_low_pass(monkeypatch):
+    arm = _kin_arm()
+    import json
+    hover = np.asarray(json.loads(transport.BIN_POSE_PATH.read_text())
+                       ["hover"]["joints_rad"], dtype=float)
+    target = _plus60(arm, (0.00, -0.14), hover)
+    assert speed.approach_path_blocker(arm, hover, target, [(0.30, 0.30)]) is None
+    monkeypatch.setattr(speed, "PATH_OBSTACLE_TOP_ABOVE_GRASP_M", 0.20)  # "tall"
+    path_mid = np.asarray(arm.kin.forward(0.5 * (hover + target)))[:2]
+    assert speed.approach_path_blocker(arm, hover, target, [tuple(path_mid)]) == tuple(path_mid)
+    near = speed.approach_path_closest(arm, hover, target, [tuple(path_mid)])
+    assert near[2] < 0.01 and near[3] > 0.0
+
+
+def test_blocked_travel_goes_via_a_higher_point(monkeypatch):
+    import types
+    calls = []
+    monkeypatch.setattr(speed, "field_obstacles", lambda: [(0.1, 0.1)])
+    blocked = {"n": 0}
+
+    def blocker(_arm, _start, target, _obstacles):
+        blocked["n"] += 1
+        return (0.1, 0.1) if blocked["n"] == 1 else None  # direct blocked, safe clear
+
+    monkeypatch.setattr(speed, "approach_path_blocker", blocker)
+    monkeypatch.setattr(speed, "approach_path_closest", lambda *_a: None)
+    monkeypatch.setattr(speed, "raised_pose", lambda _arm, q, dz: np.asarray(q) + dz)
+    monkeypatch.setattr(speed, "move_on_profile",
+                        lambda _arm, q, _d, label: calls.append((label, np.asarray(q))))
+    arm = types.SimpleNamespace(joints=lambda: np.zeros(5), kin=object())
+    speed.move_to_high_approach(arm, np.ones(5), 1.0)
+    assert [c[0] for c in calls] == ["상공 이동 (높게 우회)", "상공 이동"]
+    np.testing.assert_allclose(calls[0][1], np.ones(5) + speed.SAFE_TRANSFER_RAISES_M[0])
+
+
+def test_clear_path_order_puts_unblocked_targets_first(monkeypatch):
+    import types
+    a, b, c = (types.SimpleNamespace(x=x, y=0.1) for x in (0.1, 0.2, 0.3))
+    monkeypatch.setattr(transport, "_BIN_HOVER_JOINTS", np.zeros(5))
+    monkeypatch.setattr(transport, "_field_clusters", [a, b, c])
+    monkeypatch.setattr(transport, "solve_harvest_approach",
+                        lambda _arm, _cal, cl, _s, **_k: (None,) * 5 + ([np.full(5, cl.x)],))
+    # b's path is blocked while c is still on the field
+    monkeypatch.setattr(speed, "approach_path_blocker",
+                        lambda _arm, _s, t, obs: (0.3, 0.1) if t[0] == 0.2 and (0.3, 0.1) in obs else None)
+    arm = types.SimpleNamespace(kin=object())
+    assert speed.order_clear_paths(arm, None, [a, b, c]) == [a, c, b]
+
+
+
+def test_lift_fast_then_back_to_the_carry_load(monkeypatch):
+    install_taught_bin(monkeypatch)
+    stages = [deg_joints(-80.0, 10 * k, 0, 0, 0) for k in (3, 2, 1, 0)]
+    prealign = deg_joints(-80.0, 40, 0, 0, 0)
+    monkeypatch.setattr(speed, "wait_at_hover_before_first_drop", None)
+    monkeypatch.setattr(speed, "held_path_is_clear", lambda *_a: False)
+    monkeypatch.setattr(transport, "_slow_load", False)
+    arm = RecordingArm(stages[3])
+    arm.load = "held"
+    monkeypatch.setattr(transport, "set_motion_load",
+                        lambda a, load: setattr(a, "load", load))
+    seen = []
+    monkeypatch.setattr(speed, "move_on_profile",
+                        lambda a, _q, _d, label: seen.append((label, a.load)))
+    assert speed.trapezoid_held_transport(arm, prealign, stages)
+    assert seen[0] == ("+40mm 리프트", "lift")
+    assert seen[1][1] == "held"  # the carry itself is back on its own load
+    assert speed.MOTION_LOADS["descent_fast"][1:] == (
+        speed.FAST_DESCENT_VELOCITY, speed.FAST_DESCENT_ACCEL)
+
+
+def test_fast_descent_goes_to_plus30_on_its_own_load(monkeypatch):
+    import types
+    loads, moves = [], []
+    monkeypatch.setattr(transport, "set_motion_load", lambda _a, load: loads.append(load))
+    monkeypatch.setattr(speed, "move_on_profile",
+                        lambda _a, q, _d, label: moves.append((label, np.asarray(q))))
+    stages = [np.full(5, float(i)) for i in range(4)]
+    speed.fast_descent_to_plus30(types.SimpleNamespace(joints=lambda: stages[0]), stages)
+    assert loads == ["descent_fast"]
+    assert moves[0][0] == "빠른 하강 (+30mm)"
+    np.testing.assert_allclose(moves[0][1], stages[1])
+
+
+def test_out_of_reach_stop_falls_back_to_60mm(monkeypatch):
+    calls = []
+
+    def base(_arm, xyz, *_a, **_k):
+        calls.append(float(xyz[0][2]))
+        if xyz[0][2] > 0.1:
+            raise ValueError("도달 불가")
+        return "plan"
+
+    monkeypatch.setattr(speed, "_base_plan", base)
+    xyz = [np.array([0.25, 0.0, 0.012 + c]) for c in (0.12, 0.03, 0.01, 0.0)]
+    assert speed.plan_with_approach_fallback(None, xyz, None, 0.0, 0.0) == "plan"
+    assert calls == pytest.approx([0.132, 0.072])
+
+
+
+@pytest.mark.parametrize("pending, start_j1, y, folds", [
+    (True, -30.0, 0.15, True),    # bin hover (minus) -> plus pumpkin: crosses
+    (True, -30.0, -0.15, False),  # same side: direct as before
+    (True, 30.0, -0.15, True),    # plus -> minus crosses too
+    (False, -30.0, 0.15, False),  # already folded (first / after a fold)
+])
+def test_empty_arm_crosses_the_front_folded_at_scan_height(
+        monkeypatch, pending, start_j1, y, folds):
+    import types
+    monkeypatch.setattr(speed, "_direct_hover_pending", pending)
+    scan_fold = np.radians([-3.6, -51.9, 31.6, 70.2, -12.4])
+    monkeypatch.setattr(transport, "_BIN_FOLDED_JOINTS", scan_fold)
+    moves = []
+    monkeypatch.setattr(speed, "move_on_profile",
+                        lambda _a, q, _d, label: moves.append((label, np.asarray(q))))
+    start = np.radians([start_j1, -20.0, -20.0, 95.0, 78.0])
+    arm = types.SimpleNamespace(joints=lambda: start)
+    speed.cross_at_scan_height(arm, types.SimpleNamespace(x=0.1, y=y))
+    if folds:
+        assert moves[0][0] == "스캔 높이로 접기 (반대편 이동)"
+        np.testing.assert_allclose(moves[0][1][1:], scan_fold[1:])  # scan pose
+        assert moves[0][1][0] == start[0]          # folds where it is
+        assert speed._direct_hover_pending is False  # then plans from the fold
+    else:
+        assert moves == [] and speed._direct_hover_pending is pending

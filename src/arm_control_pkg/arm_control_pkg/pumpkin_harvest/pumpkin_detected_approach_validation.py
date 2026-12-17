@@ -61,7 +61,7 @@ TARGET_X_OFFSET_M = 0.010
 TARGET_Y_OFFSET_M = 0.000
 
 # Kept separate from both calibration JSON files so it can be tuned later.
-VINE_AVOIDANCE_Z_OFFSET_M = 0.010
+VINE_AVOIDANCE_Z_OFFSET_M = 0.008  # 2026-11-10: 10 -> 8 mm (user: all grasps 2 mm lower)
 APPROACH_CLEARANCES_M = (0.080, 0.050, 0.030)
 
 CAMERA_MOVE_DURATION_SEC = 6.0
@@ -288,6 +288,12 @@ def stable_pixel(history) -> tuple[float, float] | None:
     return float(median[0]), float(median[1])
 
 
+# Per-angle screen grid of the XYZ calibration tools (tools.pumpkin_multiangle_*):
+# SCREEN_GRID_SIZE x SCREEN_GRID_SIZE cells over the calibration box. 2026-11-08:
+# 3 -> 5 (25 cells; the old 3x3 samples stay until their cell is redone).
+SCREEN_GRID_SIZE = 5
+
+
 def choose_pumpkin(
     model: YOLO, cap, calibration, *, show_grid: bool = False
 ) -> tuple[float, float] | None:
@@ -321,19 +327,20 @@ def choose_pumpkin(
             high = np.max(calibration["image_points"], axis=0)
             x0, y0 = (int(round(value)) for value in low)
             x1, y1 = (int(round(value)) for value in high)
-            for fraction in (1.0 / 3.0, 2.0 / 3.0):
-                x = int(round(x0 + (x1 - x0) * fraction))
-                y = int(round(y0 + (y1 - y0) * fraction))
+            n = SCREEN_GRID_SIZE
+            for k in range(1, n):
+                x = int(round(x0 + (x1 - x0) * k / n))
+                y = int(round(y0 + (y1 - y0) * k / n))
                 cv2.line(annotated, (x, y0), (x, y1), (255, 0, 255), 1)
                 cv2.line(annotated, (x0, y), (x1, y), (255, 0, 255), 1)
-            for row in range(3):
-                for column in range(3):
-                    label = str(row * 3 + column + 1)
-                    x = int(round(x0 + (x1 - x0) * (column + 0.08) / 3.0))
-                    y = int(round(y0 + (y1 - y0) * (row + 0.18) / 3.0))
+            for row in range(n):
+                for column in range(n):
+                    label = str(row * n + column + 1)
+                    x = int(round(x0 + (x1 - x0) * (column + 0.08) / n))
+                    y = int(round(y0 + (y1 - y0) * (row + 0.18) / n))
                     cv2.putText(
                         annotated, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55, (255, 0, 255), 2,
+                        0.45 if n > 3 else 0.55, (255, 0, 255), 1 if n > 3 else 2,
                     )
 
         if len(detections) != 1:

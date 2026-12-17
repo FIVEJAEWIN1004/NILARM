@@ -105,10 +105,7 @@ class PrescanCoordinator:
                 self._log('pre-scan: expired unused; arm returns to park')
                 return False
             session.reached_gate = True
-            display, pending = session.display, session.display_result
         self._log('pre-scan: /harvest received; harvesting scanned pumpkins')
-        if pending is not None and display is not None:
-            display(pending)
         return True
 
     def _feedback(self, session, count, status):
@@ -125,9 +122,12 @@ class PrescanCoordinator:
         return bool(callback is not None and callback())
 
     def _display(self, session, text):
+        """The A/B result goes to the LCD as soon as a /harvest goal (Pinky at
+        STATION) claims the session, not at the gate: a green pumpkin loaded
+        first reaches the gate seconds later (2026-11-10)."""
         with self._lock:
-            if not session.reached_gate:
-                session.display_result = text  # sent once harvest starts
+            if not session.claimed:
+                session.display_result = text  # sent when /harvest claims it
                 return
             callback = session.display
         if callback is not None:
@@ -164,6 +164,9 @@ class PrescanCoordinator:
                 session.feedback = feedback_callback
                 session.cancel = cancel_callback
                 session.display = display_result_callback
+                pending, session.display_result = session.display_result, None
+        if usable and pending is not None and display_result_callback is not None:
+            display_result_callback(pending)  # Pinky at STATION: show it now
         try:
             if usable:
                 self._log('/harvest: using pre-scan (waiting if still scanning)')

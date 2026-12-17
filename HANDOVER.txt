@@ -1,0 +1,429 @@
+================================================================================
+ NILARM 호박 수확 로봇 — 인수인계 문서
+ 작성: 2026-12-17 (KSAM 2026 7회/8회 대회 기준)
+ GitHub: github.com/FIVEJAEWIN1004/NILARM  (브랜치: pinky-route-speedup)
+================================================================================
+
+목차
+  1. 한눈에 보는 시스템
+  2. 하드웨어 / 네트워크
+  3. USB 안의 파일과 설치 방법
+  4. 처음부터 환경 만들기
+  5. 알고리즘 — Pinky 주행
+  6. 알고리즘 — 로봇팔 수확
+  7. 명령어 모음 (어느 기기에서 무엇을)
+  8. 대회 당일 순서
+  9. 캘리브레이션 (팔을 새로 설치했거나 카메라가 바뀌었을 때)
+ 10. 튜닝은 어디서 하나
+ 11. 테스트
+ 12. 겪었던 문제와 교훈
+ 13. 절대 하지 말 것
+
+
+--------------------------------------------------------------------------------
+1. 한눈에 보는 시스템
+--------------------------------------------------------------------------------
+KSAM 대회용 "호박 수확 로봇". ROS 2 Jazzy 기반. 두 대의 컴퓨터가 같이 일한다.
+
+  [Pinky]  라즈베리파이 모바일 로봇
+           - 바닥의 노란 경계선을 카메라로 보고 따라 주행
+           - 수확 지점(STATION)에 정지 → 노트북에 "수확해" 요청(/harvest)
+           - 수확 끝나면 다음 지점 → 골인
+           - LED / LCD / 음악으로 상태 표시
+
+  [노트북 + 로봇팔(OMX, 6축)]
+           - /harvest Action Server 실행
+           - 팔 손목 카메라 + YOLO로 호박을 찾고
+           - 주황(익은) 호박만 집어서 바구니에 넣음
+           - 8회 대회: 초록(불량) 호박은 불량 적재함에 따로 넣음
+
+  두 기기는 같은 Wi-Fi, ROS_DOMAIN_ID=99 로 통신.
+  Pinky가 SSH로 노트북의 수확 서버를 원격으로 켠다. (노트북에서 따로 켤 필요 없음)
+
+전체 흐름:
+  Pinky: ksam_check
+    → Pinky 점검 + SSH로 노트북 점검(팔 서보/카메라/캘리브레이션/모델/전원)
+    → 노트북 수확 서버 재시작, Pinky launch를 DISABLED(정지) 상태로 대기
+    → Enter → Pinky 출발
+    → 출발과 동시에 노트북 팔이 "미리 스캔(pre-scan)" 시작 (Pinky가 달리는 동안)
+    → Pinky가 STATION 도착 → /harvest 요청 → 이미 스캔된 결과로 바로 수확
+    → 수확 완료 → Pinky 다음 지점 → 골인
+
+
+--------------------------------------------------------------------------------
+2. 하드웨어 / 네트워크
+--------------------------------------------------------------------------------
+  Pinky   : pinky@172.20.10.2   (라즈베리파이, 카메라, 모터, LED, LCD, 부저)
+  노트북  : fivejaewin@172.20.10.3  (로봇팔 OMX, 손목 카메라 Innomaker)
+  (위 IP는 2026년 대회 때 핫스팟 기준. 네트워크 바뀌면 달라짐)
+
+  로봇팔: 6축 팔, omx_f 드라이버로 제어, USB 시리얼 /dev/ttyACM0
+          서보는 Dynamixel XL430 계열 (최대 ~340 deg/s)
+  팔 카메라: Innomaker. /dev/videoN 번호가 아니라 "이름"으로 찾는다 (arm_camera.py).
+            노트북 내장 카메라로 절대 대신하지 않음 → 못 찾으면 수확 시작 안 함.
+
+  ROS 통신 (중요한 것만)
+  | 이름                       | 누가 → 누구               | 용도 |
+  | /camera/image/compressed   | Pinky 카메라 → 주행 노드  | 노란선 보기 |
+  | /odom                      | Pinky 모터 → 주행 노드    | 이동 거리/각도 |
+  | /cmd_vel                   | 주행 노드 → 모터          | 속도 명령 |
+  | /camera_drive/enable       | (서비스) 출발 스위치      | true여야 움직임 |
+  | /camera_drive/state        | 주행 노드 → 모니터링      | 현재 상태 |
+  | /harvest                   | (액션) Pinky → 노트북     | 수확 요청 |
+  | /harvest/prescan           | (서비스) → 노트북         | 미리 스캔 |
+  | /harvest/display_result    | 노트북 → Pinky LCD        | "A-N / B-N" 표시 |
+
+
+--------------------------------------------------------------------------------
+3. USB 안의 파일과 설치 방법
+--------------------------------------------------------------------------------
+  NILARM_20261217/
+    pinky_NILARM.tar.gz        Pinky에 설치할 것
+    laptop_NILARM.tar.gz       노트북에 설치할 것
+    NILARM_full.bundle         git 전체 기록 백업 (커밋된 것만)
+    uncommitted_changes.patch  커밋 안 된 변경분 (참고용)
+    README.txt
+    NILARM_인수인계.txt         (이 파일)
+
+  ※ 왜 압축파일인가?
+    USB가 exFAT이라 그냥 복사하면 실행 권한(+x)이 사라진다.
+    tar.gz는 권한을 보존한다. 그래서 반드시 "홈 폴더에" 풀어야 한다.
+    USB 안에서 풀면 또 권한이 사라짐!
+
+  [Pinky에 설치]  (Pinky 터미널)
+    mv ~/NILARM ~/NILARM_old           # 기존 것이 있으면 백업
+    tar xzf "/media/$USER/<USB이름>/NILARM_20261217/pinky_NILARM.tar.gz" -C ~
+    cd ~/NILARM && ./scripts/setup_pinky.sh
+
+  [노트북에 설치]  (노트북 터미널)
+    mv ~/NILARM ~/NILARM_old
+    tar xzf "/media/$USER/<USB이름>/NILARM_20261217/laptop_NILARM.tar.gz" -C ~
+    cd ~/NILARM
+    source /opt/ros/jazzy/setup.bash
+    colcon build --symlink-install
+
+  [git 기록까지 받고 싶으면]
+    git clone NILARM_full.bundle ~/NILARM
+    cd ~/NILARM && git checkout pinky-route-speedup
+    그 위에 tar.gz를 한 번 더 풀면 최신 상태가 된다.
+    (또는 GitHub에서 clone)
+
+  Pinky용 tar 안에 든 것:
+    src/nilarm_bringup      대회 진입점 (launch, nilarm, nilarm-start, ksam_go)
+    src/pinky_camera_drive  주행 노드 + 튜닝 yaml
+    src/pinky_media         LED/LCD/음악
+    src/interfaces_pkg      메시지/액션 정의 (노트북과 공유)
+    scripts/                Pinky 명령어들 (ksam_check 등)
+
+  노트북용 tar 안에 든 것:
+    src/arm_control_pkg     로봇팔 수확 전부 (+ 캘리브레이션 json)
+    src/vision_pkg          YOLO 모델(models/*.pt) + 색 분류
+    src/interfaces_pkg      메시지/액션 정의
+    src/pinky_camera_drive  HSV 캘리브레이터 때문에 포함
+    scripts/                run_harvest_server.sh, activate_pumpkin_harvest.sh, ksam_hsv_calibrate
+
+
+--------------------------------------------------------------------------------
+4. 처음부터 환경 만들기
+--------------------------------------------------------------------------------
+  [노트북]
+    - Ubuntu 24.04 + ROS 2 Jazzy  (/opt/ros/jazzy)
+    - 파이썬 가상환경 ~/venv/omx
+        pip install ultralytics opencv-python numpy
+        + omx_f (로봇팔 드라이버) 설치
+    - 환경 적용: source ~/NILARM/scripts/activate_pumpkin_harvest.sh
+      (venv → ROS → install 순서. 순서 틀리면 import 에러)
+    - 로봇팔 USB 권한: sudo usermod -aG dialout $USER  (재로그인)
+
+  [Pinky]
+    - ROS 2 Jazzy + pinky_bringup(~/pinky_pro), camera_pkg(~/camera_ws),
+      pinkylib, pinky_lcd  (Pinky 기본 제공 패키지)
+    - ./scripts/setup_pinky.sh
+        Pinky에 필요한 4개 패키지만 ~/NILARM/.pinky_ws/ 에 빌드
+        nilarm, nilarm-start, ksam_* 명령을 ~/.local/bin 에 링크
+    - 노트북 SSH 등록 (1회):
+        ./scripts/setup_remote_harvest.sh fivejaewin@<노트북IP>
+        "모두 OK" 나올 때까지 반복. 주소는 ~/NILARM/.nilarm_remote_env 에 저장됨.
+
+
+--------------------------------------------------------------------------------
+5. 알고리즘 — Pinky 주행  (src/pinky_camera_drive/pinky_camera_drive/camera_straight_drive.py)
+--------------------------------------------------------------------------------
+  핵심 아이디어: "노란 경계선에서 일정 간격을 유지하며 정해진 거리만큼 간다"
+               + "곡선 구간은 odom(바퀴 회전) 기준으로 베지어 곡선 따라 이동"
+
+  (1) 노란선 추종 (CAMERA_DRIVING)
+      - 카메라 영상 하단 ROI에서 HSV로 노란색 픽셀만 뽑음 (yellow_* 임계값)
+      - 조명 따라 S/V를 자동 보정 (적응형)
+      - 노란 픽셀들에 직선 피팅 → 선의 x 위치를 목표(boundary_reference_x)와 비교
+      - 오차 × kp → 회전속도. 직진속도는 고정
+      - odom으로 target_distance_m(약 0.82m) 가면 다음 단계
+
+  (2) 곡선/지점 이동 (CURVE_..., STATION_..., NEXT_STOP_...)
+      - 시작 위치 기준 목표 (앞 m, 오른쪽 m, 회전각 deg)를 yaml에 적어둠
+      - 시작→목표를 베지어 곡선으로 만들고 lookahead 점을 추종
+      - 목표 근처에서 감속, brake_lead_m 만큼 미리 정지 (관성 보정)
+
+  (3) STATION (수확 지점)
+      - 정지 → /harvest goal 전송 → 결과 올 때까지 대기 (STATION_LOAD_WAIT)
+      - 결과 오면 다음 지점으로
+
+  (4) 마무리
+      - FINAL_CAMERA_DRIVING (다시 노란선 추종) → FINAL_STRAIGHT_DRIVING → FINAL_REACHED
+
+  상태 순서(대략):
+    DISABLED → CAMERA_DRIVING → CURVE_TO_FIRST_POINT → ... → STATION_LOAD_WAIT
+    → STATION_TO_NEXT_STOP → ... → FINAL_CAMERA_DRIVING → FINAL_STRAIGHT_DRIVING
+    → FINAL_REACHED.   이상하면 FAULT (정지).
+    실제 경로 모드는 yaml의 station_direct_mode / waypoint_station_mode 로 고름.
+    이름에 TEST가 들어간 상태는 yaml 테스트 플래그로만 들어감.
+
+  안전 장치 (약화시키지 말 것!)
+    - 노드는 DISABLED로 시작, enable 전에는 속도 0만 냄
+    - enable 시 카메라 프레임/노란선/odom/수확 서버 다 확인되어야 출발
+    - launch의 노드 중 하나라도 죽으면 전체 종료
+    - Ctrl+C = 즉시 정지
+
+
+--------------------------------------------------------------------------------
+6. 알고리즘 — 로봇팔 수확  (src/arm_control_pkg/arm_control_pkg/pumpkin_harvest/)
+--------------------------------------------------------------------------------
+  파일 계층 (위가 아래를 import해서 덧붙이는 구조):
+    harvest_action_server.py   /harvest 서버 (ROS 연결부)
+    prescan.py                 Pinky 주행 중 미리 스캔
+    harvest_8th.py             8회: v5 + 초록 호박 → 불량 적재함
+    ..._to_bin_v5.py           7회: 대회 출력 "A-N / B-N"
+    ..._to_bin_v4.py           팔 속도/모션 프로파일 튜닝
+    ..._to_bin_v2.py           바구니까지 전체 자동
+    pumpkin_auto_scan_count_orange_harvest.py   스캔/개수세기/주황 분류
+    pumpkin_*_validation.py    접근·파지 공통 로직
+    joint_trajectory.py        부드러운 관절 이동 (사다리꼴 속도, 진동 억제)
+
+  단계별:
+
+  (1) 스캔
+      - 팔을 접은 "카메라 자세"로 만들고 joint1(바닥 회전축)을 돌려가며 여러 각도에서 사진
+        현재 각도: -130 / -100 / -70 / +70 / +100 / +130 도
+      - 각 각도에서 팔이 흔들림이 멈출 때까지 기다린 뒤(settle) 여러 프레임 촬영
+
+  (2) 검출 + 색 분류
+      - YOLO (src/vision_pkg/models/nil_pumpkin.pt)로 호박 박스 검출
+      - 박스 안쪽 영역 HSV로 ORANGE / GREEN / UNKNOWN 분류 (vision_pkg color_classifier)
+
+  (3) 픽셀 → 로봇 좌표
+      - 9점 호모그래피: 바닥에 마커 9개 놓고, 화면 클릭 + 그리퍼로 실제 터치해서 만든
+        "화면 픽셀 ↔ 팔 기준 바닥 XY" 변환 (pumpkin_plane_calibration.json)
+      - 다른 각도에서 찍은 건 joint1 회전각만큼 좌표를 돌려줌
+      - 각도별 / 화면 위치별 오차 보정값 적용 (pumpkin_multiangle_xy_residual.json)
+
+  (4) 중복 제거
+      - 여러 각도/프레임에서 같은 호박이 여러 번 보이니 로봇 기준 XY로 가까운 것끼리 묶음
+      - 묶음 하나 = 호박 하나. ORANGE 묶음만 수확 대상
+      - +Y 쪽 = A구역, -Y 쪽 = B구역 → "A-N / B-N" 출력 (LCD에도 표시)
+
+  (5) 접근 + 파지
+      - IK(역기구학)로 목표 위에 자세 계산 → 위에서 내려감
+        (안전 높이 → 빠르게 +30mm까지 → 마지막은 천천히)
+      - 파지 자세(피치, 높이)는 직접 가르친 값 (pumpkin_grasp_pose_calibration.json)
+      - 그리퍼: force_grasp (닫힘 목표 유지 + 일정 전류로 꽉 쥠)
+      - 들어올린 직후 그립 확인 → 놓쳤으면 내려놓고 재시도
+
+  (6) 바구니로
+      - 접은 자세로 회전 → 바구니 위(hover) → 내려가서 놓기
+      - 바구니 자세: pumpkin_new_bin_pose.json, 불량함: pumpkin_defect_bin_pose.json
+      - 다음 호박으로 바로 이동 (가운데로 안 돌아감)
+      - 다 끝나면 park 자세
+
+  (7) pre-scan (시간 단축의 핵심)
+      - Pinky 출발 순간 노트북 팔이 스캔 시작 → 끝나면 대기
+      - Pinky가 STATION 도착해서 /harvest 보내면 스캔 결과로 바로 수확
+      - 결과는 1번만 사용. 180초 지나면 만료 → 그땐 그냥 다시 스캔부터
+      - pre-scan 실패해도 주행엔 영향 없음
+
+
+--------------------------------------------------------------------------------
+7. 명령어 모음 (어느 기기에서 무엇을)
+--------------------------------------------------------------------------------
+  ★ 항상 "어느 기기"에서 치는지 확인! 둘 다 ~/NILARM 이 있어서 헷갈림.
+    (실제로 수확 서버를 Pinky에서 켜서 서버가 2개 되는 사고가 있었음)
+
+  [Pinky]
+    ksam_check                 대회 전 점검 → 통과하면 준비 → Enter = 출발  ★대회용
+    ksam_check --check-only    점검만 (아무것도 안 켜고 안 움직임)
+    ksam_nilarm_ready          노트북 서버 예열 + Pinky DISABLED 대기
+    ksam_nilarm_8th            8회 대회 실행 (초록 호박 불량함)
+    ksam_nilarm_7th            7회 대회 실행
+    nilarm                     기본 대회 실행 (launch + 자동 출발)
+    NILARM_AUTO_START=0 nilarm launch만, 출발은 나중에 nilarm-start
+    nilarm-start               점검 후 출발 (수동 재시도/디버그)
+    pinky_drive_test           주행만 테스트 (노트북 없이). 구간마다 Enter
+      pinky_drive_test step_mode:=false     쉬지 않고 연속
+      pinky_drive_test step_from_leg:=10    10구간부터
+    ksam_hsv_calibrate         카메라 켜고 노트북에 HSV 캘리브레이터 띄움
+    ./scripts/setup_pinky.sh   빌드 + 명령어 링크 (설치/업데이트 후)
+    ./scripts/update_pinky.sh  git pull + 재빌드 (로컬 변경 없을 때만)
+    ./scripts/setup_remote_harvest.sh user@host   노트북 SSH 등록
+
+  [노트북]
+    source scripts/activate_pumpkin_harvest.sh   환경 적용 (팔 관련 명령 전에)
+    scripts/run_harvest_server.sh status         서버 상태
+    scripts/run_harvest_server.sh restart        서버 재시작 (stop은 없음, restart 사용)
+    scripts/run_harvest_server.sh build          arm 패키지 빌드
+    scripts/run_harvest_server.sh check          서버 확인
+    tail -f .nilarm_logs/harvest_server.log      서버 로그 실시간 보기 ★디버그 필수
+    python3 -m arm_control_pkg.pumpkin_harvest.preflight   팔 점검 (안 움직임)
+    ros2 run arm_control_pkg fake_harvest_server  팔 없이 가짜 서버 (Pinky 연동 테스트)
+    ksam_hsv_calibrate [--no-deploy]             노란선 HSV 클릭 보정 → Pinky로 배포
+
+  [노트북 — 캘리브레이션/확인 도구]  python3 -m arm_control_pkg.pumpkin_harvest.tools.<이름>
+    pumpkin_camera_only_view          카메라+YOLO+색 미리보기 (팔 안 움직임) ★안전
+    pumpkin_camera_marker_view        팔을 스캔 자세로 옮기고 미리보기 (팔 움직임!)
+    pumpkin_plane_calibration         9점 바닥 캘리브레이션
+    pumpkin_plane_xy_validation       9점 결과 확인 (바닥까지 안 내려감)
+    pumpkin_grasp_pose_calibration    파지 자세 가르치기
+    pumpkin_multiangle_xy_micro_adjust   각도별 XYZ 보정
+    pumpkin_multiangle_xyz_grid_adjust   각도별 화면 5x5 격자 XYZ 보정
+    pumpkin_single_grasp_lift_validation 한 개 집어서 30mm 들기 테스트
+    pumpkin_new_bin_pose_teach        바구니 자세 가르치기 (--defect = 불량함)
+    pumpkin_new_bin_pose_validation   바구니 자세 확인
+    arm_vibration_measure             팔 진동 측정 (진동 억제 튜닝용)
+
+  [ROS 상태 보기] (둘 다, ROS_DOMAIN_ID=99 설정 후)
+    ros2 topic echo /camera_drive/state
+    ros2 action list -t        → /harvest 가 1개만 있어야 함
+    ros2 node list
+
+
+--------------------------------------------------------------------------------
+8. 대회 당일 순서
+--------------------------------------------------------------------------------
+  1) 노트북, Pinky 둘 다 대회 Wi-Fi(또는 핫스팟)에 연결. IP 확인.
+     IP 바뀌었으면 Pinky에서 ./scripts/setup_remote_harvest.sh 다시.
+  2) 로봇팔 전원 + USB 연결, 노트북은 로그인해서 바탕화면 켜둠
+     (수확 서버가 OpenCV 창을 띄우기 때문)
+  3) 노란선 색이 잘 안 잡히면: Pinky에서 ksam_hsv_calibrate
+  4) Pinky에서 ksam_check
+     - FAIL 항목 나오면 아무것도 안 켜짐. 각 항목에 고치는 방법이 나옴.
+     - 통과하면 노트북 서버 재시작 + Pinky 대기 상태
+  5) 출발 신호에 Enter → Pinky 출발 + 팔 pre-scan 시작
+  6) 문제 생기면 Pinky 터미널에서 Ctrl+C (즉시 정지)
+  7) 끝나면 노트북 .nilarm_logs/harvest_server.log 확인
+
+
+--------------------------------------------------------------------------------
+9. 캘리브레이션 (팔/카메라/테이블 위치가 바뀌었을 때만)
+--------------------------------------------------------------------------------
+  ※ *.json 은 실물 측정값. 손으로 숫자 고치지 말고 도구로 다시 만들 것.
+  ※ 도구 실행 전 항상: source scripts/activate_pumpkin_harvest.sh
+
+  순서:
+  1) pumpkin_camera_only_view       카메라·YOLO 정상인지 (팔 안 움직임)
+  2) pumpkin_plane_calibration      바닥 마커 9개: 화면 클릭 → 그리퍼로 같은 순서로 터치
+  3) pumpkin_plane_xy_validation    마커 하나 클릭 → 팔이 그 위로 가는지 확인
+  4) pumpkin_grasp_pose_calibration 호박 하나 놓고 편한 파지 높이/각도 가르침
+  5) pumpkin_multiangle_xy_micro_adjust / pumpkin_multiangle_xyz_grid_adjust
+                                    스캔 각도마다 오차 보정 (각도 바꾸면 필수)
+  6) pumpkin_single_grasp_lift_validation   실제로 집어보기
+  7) pumpkin_new_bin_pose_teach (+ --defect)  바구니/불량함 위치
+     pumpkin_new_bin_pose_validation
+  모든 도구는 단계마다 확인 단어를 입력해야 움직인다. 천천히 할 것.
+
+
+--------------------------------------------------------------------------------
+10. 튜닝은 어디서 하나
+--------------------------------------------------------------------------------
+  [주행]  src/pinky_camera_drive/config/camera_straight_drive.yaml   ★거의 다 여기
+    linear_speed, kp              직진 속도, 조향 세기
+    target_distance_m             첫 노란선 구간 거리
+    *_target_forward_m / right_m / yaw_deg   각 지점의 목표 위치
+    *_brake_lead_m                정지 위치가 넘어가면 키움
+    yellow_*                      노란색 HSV (ksam_hsv_calibrate가 자동 갱신)
+    station_stop_duration_sec 등  대기 시간
+    → 수정 후 Pinky는 symlink 빌드라 재빌드 없이 launch만 다시 하면 됨
+      (새 파일 추가했을 때만 setup_pinky.sh)
+
+  [팔]  pumpkin_full_auto_orange_harvest_to_bin_v4.py 상단 상수
+    SPEED_SCALE, ACCEL_SCALE, PHASE_ACCEL_SCALE   팔 속도/가속 배율
+    MINUS_SIDE_SHORTCUTS          지름길 사용 여부 (현재 False = 안정성 우선)
+    FINAL_PARK_LOAD               마지막 park 속도
+  joint_trajectory.py
+    SHAPER_FREQ_HZ / SHAPER_DAMPING / SHAPER_MIN_JOINT1_DEG   진동 억제
+  scan 관련 (pumpkin_auto_scan_count_orange_harvest.py)
+    스캔 각도, 프레임 수, 그리퍼 전류 GRASP_HOLD_CURRENT_MA
+  → 팔 코드 수정 후 Pinky에서 ksam_check (또는 ksam_nilarm_ready) 하면
+    노트북 서버가 바뀐 코드로 자동 재빌드/재시작됨
+
+  [수확 서버 파라미터]  harvest_action_server.py
+    harvest_all_detected=true    감지된 익은 호박 전부 수확해야 성공
+    harvest_version 5(7회) / 8(8회)
+
+
+--------------------------------------------------------------------------------
+11. 테스트
+--------------------------------------------------------------------------------
+  (노트북) source /opt/ros/jazzy/setup.bash && source install/setup.bash
+    python3 -m pytest -q src/nilarm_bringup/test
+    python3 -m pytest -q src/pinky_camera_drive/test
+    python3 -m pytest -q src/pinky_media/test
+    python3 -m pytest -q src/arm_control_pkg/test
+  하드웨어 없이 Pinky 연동 테스트: 노트북에서 fake_harvest_server
+  주행만 테스트: Pinky에서 pinky_drive_test
+
+
+--------------------------------------------------------------------------------
+12. 겪었던 문제와 교훈  (2026년 실제 경험)
+--------------------------------------------------------------------------------
+  [호박이 그리퍼에서 미끄러짐]
+    원인: 속도 문제가 아니었음. omx_f 그리퍼의 stall_guard 옵션이 닫힘 목표를
+          접촉 지점으로 바꿔버려서 "쥐는 힘이 거의 0"이었음.
+    해결: force_grasp (목표는 완전히 닫힘 + 전류로 힘 유지) + 들어올린 직후 확인.
+    다시 생기면: 로그의 [미끄러짐] [리프트 확인] 줄 먼저 보고 GRASP_HOLD_CURRENT_MA
+                조정 또는 손가락 패드 추가.
+
+  [팔 속도 높이기]
+    - 한 호박 사이클 9.9초 → 약 3~4초로 줄임
+    - 효과 있었던 것: 5차 다항식 대신 사다리꼴 속도 프로파일, 서보 프로파일 속도/가속 올림,
+      그리퍼 닫기 시간 단축, 바구니 위에서 올라가면서 놓기, pre-scan(주행 중 스캔)
+    - 효과 없었던 것: 경유점 블렌딩 (거의 0초 절약)
+    - 가속을 너무 올리면 전원이 떨어진 적 있음 (예전 전원 장치에서 가속 25)
+    - 서보 속도 한계(265)에 이미 도달. 더 빠르게 하려면 하드웨어 변경 필요
+    - +Y 쪽(joint1 > 0) 지름길은 팔이 Pinky 몸체에 부딪힘 → 접고 회전 먼저
+
+  [팔 진동]
+    빠르게 회전 후 끝이 5~8Hz로 흔들림 → ZV 입력 성형(shaper)으로 줄임.
+    joint1이 20도 이상 돌 때만 적용 (시간 절약).
+
+  [스캔 방식]
+    "연속으로 돌면서 스캔(sweep)"도 만들어 봤지만 원래의 "멈춰서 찍기" 방식으로 되돌림.
+    (노트북 .nilarm_logs/backup_sweep_scan_20261108/ 에 백업 있음)
+
+  [Wi-Fi에 인터넷이 없을 때]
+    ultralytics를 import하면 인터넷 확인 때문에 40초씩 멈춤 → activate 스크립트에서 꺼둠.
+
+  [카메라 번호가 바뀜]
+    USB 다시 꽂거나 재부팅하면 /dev/videoN이 바뀜 → 이름으로 찾도록 바꿈 (arm_camera.py).
+
+  [Pinky 카메라 busy]
+    ksam_nilarm_ready로 켜둔 launch가 카메라를 잡고 있으면 두 번째 launch가 죽음.
+    nilarm은 기존 것을 먼저 종료하도록 되어 있음.
+
+  [수확 서버가 2개]
+    run_harvest_server.sh를 Pinky에서 실행해서 생김. 반드시 노트북에서만.
+    ros2 action list 로 /harvest 서버 개수 확인 (1개여야 함).
+
+
+--------------------------------------------------------------------------------
+13. 절대 하지 말 것
+--------------------------------------------------------------------------------
+  - 주행 노드의 안전 게이트(DISABLED 시작, enable 조건) 약화시키기
+  - pumpkin_harvest/*.json 숫자를 손으로 바꾸기 (도구로 다시 캘리브레이션)
+  - 수확 서버를 Pinky에서 실행
+  - USB(exFAT) 안에서 압축 풀고 거기서 실행
+  - 팔 움직이는 도구를 주변 확인 없이 실행 (항상 비상정지 = 전원/Ctrl+C 준비)
+
+  참고 문서: 저장소 루트의 AGENTS.md (패키지별 상세 설명)
+  레거시 (안 쓰는 것): archive/, arm_control_pkg 루트의 arm_controller.py 등,
+                     vision_pkg의 camera_drive_controller.py 등
+
+  행운을 빕니다!
+================================================================================

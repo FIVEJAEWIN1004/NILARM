@@ -109,7 +109,7 @@ def test_prealign_uses_joint1_change_from_actual_start(
         np.testing.assert_array_equal(target, expected)
     assert arm.close_calls == [{
         "duration": harvest.GRIPPER_CLOSE_DURATION_SEC,
-        "stall_guard": True,
+        "stall_guard": False,
         "wait": True,
     }]
     assert harvest.GRIPPER_CLOSE_DURATION_SEC == pytest.approx(0.4)
@@ -217,7 +217,7 @@ def test_continuous_approach_passes_high_and_stops_only_at_grasp(monkeypatch):
     assert captured["caps"] == pytest.approx((21.9, 21.9))
     assert arm.close_calls == [{
         "duration": harvest.GRIPPER_CLOSE_DURATION_SEC,
-        "stall_guard": True,
+        "stall_guard": False,
         "wait": True,
     }]
 
@@ -606,9 +606,22 @@ def test_skip_prealign_rotation_goes_straight_to_plus80(monkeypatch, skip):
 
 
 @pytest.mark.parametrize(("joint1_deg", "skip"), [(-80.0, True), (100.0, False)])
-def test_prealign_rotation_skipped_only_on_the_minus_side(joint1_deg, skip):
+def test_prealign_rotation_skipped_only_on_the_minus_side(
+        monkeypatch, joint1_deg, skip):
+    from arm_control_pkg.pumpkin_harvest import (
+        pumpkin_full_auto_orange_harvest_to_bin_v4 as v4,
+    )
+    monkeypatch.setattr(v4, "MINUS_SIDE_SHORTCUTS", True)  # shortcut mode
+    prealign = deg_joints(joint1_deg, -51.94, 31.55, 70.22, -12.39)
+    assert v4.should_skip_prealign_rotation(prealign) is skip
+
+
+@pytest.mark.parametrize("joint1_deg", [-80.0, 100.0])
+def test_both_sides_grasp_the_plus_side_way_by_default(joint1_deg):
     from arm_control_pkg.pumpkin_harvest import (
         pumpkin_full_auto_orange_harvest_to_bin_v4 as v4,
     )
     prealign = deg_joints(joint1_deg, -51.94, 31.55, 70.22, -12.39)
-    assert v4.should_skip_prealign_rotation(prealign) is skip
+    assert v4.MINUS_SIDE_SHORTCUTS is False
+    assert v4.should_skip_prealign_rotation(prealign) is False  # rotate first
+    assert v4.shortcut_allowed(prealign) is False               # fold after lift

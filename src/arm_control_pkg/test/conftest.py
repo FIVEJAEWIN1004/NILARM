@@ -47,3 +47,11 @@ def _pristine_harvest_modules():
         for key in set(vars(module)) - set(state):
             del vars(module)[key]
         vars(module).update(state)
+
+
+@pytest.fixture(autouse=True)
+def _no_scan_view_images(_pristine_harvest_modules, monkeypatch):
+    """Tests never write into the real .nilarm_logs/scan_views."""
+    for module in _PRISTINE:
+        if hasattr(module, "SCAN_VIEW_DIR"):
+            monkeypatch.setattr(module, "SCAN_VIEW_DIR", None)

@@ -282,7 +282,9 @@ def test_final_camera_starts_straight_at_target_distance():
     )
     node._start_final_straight = node.finished.append
     node.step_mode = False
+    node.harvest_departed_early = False
     node._step_gate = Drive._step_gate.__get__(node)
+    node._finish_final_camera_drive = Drive._finish_final_camera_drive.__get__(node)
     msg = types.SimpleNamespace(pose=types.SimpleNamespace(pose=types.SimpleNamespace(
         position=types.SimpleNamespace(x=1.0, y=2.44),
         orientation=types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0))))
@@ -303,16 +305,16 @@ def test_yaml_has_final_route_target_and_camera_speed():
     )
     params = yaml.safe_load(config_path.read_text())['camera_straight_drive'][
         'ros__parameters']
-    assert params['linear_speed'] == 0.20
+    assert params['linear_speed'] == 0.26
     assert params['next_stop_linear_speed'] == 0.15
     assert params['next_stop2_linear_speed'] == params['next_stop_linear_speed'] == 0.15
     assert params['next_stop_target_forward_m'] == 0.26
     assert params['next_stop_target_right_m'] == 0.29
     assert params['next_stop_target_yaw_deg'] == -90.0
     assert params['curve_linear_speed'] == 0.04
-    assert params['final_camera_distance_m'] == 0.425   # 0.45 - 0.025
+    assert params['final_camera_distance_m'] == 0.625   # 2026-11-09
     assert params['final_camera_linear_speed'] == 0.26
-    assert params['final_straight_distance_m'] == 0.425
+    assert params['final_straight_distance_m'] == 0.225
     assert params['final_straight_linear_speed'] == params[
         'final_camera_linear_speed']
 
@@ -683,7 +685,7 @@ def test_line_follow_runs_at_linear_speed_above_other_legs_cap():
     assert node.published[-1].linear.x == pytest.approx(0.20)
 
 
-def first_curve_node(x, y, yaw_deg=-60.0, progress=0):
+def first_curve_node(x, y, yaw_deg=-60.0, progress=0, **extra):
     """② from (0,0,0) to 0.22 ahead / 0.19 right / -60 deg, robot at (x, y)."""
     published, finished = [], []
     node = types.SimpleNamespace(
@@ -699,6 +701,8 @@ def first_curve_node(x, y, yaw_deg=-60.0, progress=0):
         curve_kp_position=1.5, curve_kp_yaw=0.8, max_angular_speed=0.15,
         control_rate=20.0, steering_command=0.0, max_linear_speed=0.10,
         cmd_pub=types.SimpleNamespace(publish=published.append), command_active=False)
+    for key, value in extra.items():
+        setattr(node, key, value)
     node._normalize_angle = Drive._normalize_angle
     node._in_second_next_stop = Drive._in_second_next_stop.__get__(node)
     node._finish_first_curve = lambda now, path_complete=False: finished.append(path_complete)
@@ -714,6 +718,35 @@ def test_first_curve_uses_its_own_speed_and_turn_cap():
     # Sharp start: the 0.50 turn cap, not 0.10, sets the speed (old: 0.15 cap).
     assert 0.04 < command.linear.x <= 0.10
     assert -0.50 <= command.angular.z < -0.15  # above the line-follow cap 0.15
+
+
+HARD = dict(first_curve_hard_stop=True, first_curve_brake_lead=0.011,
+            first_curve_linear_speed=0.15, first_curve_max_angular_z=0.60)
+
+
+def test_first_curve_hard_stop_keeps_full_speed_near_the_target():
+    # 4 cm before the target on its heading: the old slowdown gave 0.032 m/s
+    x = 0.22 - 0.04 * math.cos(math.radians(-60.0))
+    y = -0.19 - 0.04 * math.sin(math.radians(-60.0))
+    slow = first_curve_node(x, y, progress=110)
+    Drive._control_curve(slow, Stamp())
+    hard = first_curve_node(x, y, progress=110, **HARD)
+    Drive._control_curve(hard, Stamp())
+    assert slow.published[-1].linear.x < 0.05
+    assert hard.published[-1].linear.x > 0.10  # no goal slowdown
+    assert hard.published[-1].linear.x <= 0.15  # its own ceiling, above 0.10
+
+
+def test_first_curve_hard_stop_triggers_brake_lead_early():
+    # 2.8 cm short of the target on its heading: outside 2 cm, inside 2 + 1.1
+    x = 0.22 - 0.028 * math.cos(math.radians(-60.0))
+    y = -0.19 - 0.028 * math.sin(math.radians(-60.0))
+    hard = first_curve_node(x, y, progress=115, **HARD)
+    Drive._control_curve(hard, Stamp())
+    assert hard.finished == [False] and hard.published == []
+    plain = first_curve_node(x, y, progress=115)
+    Drive._control_curve(plain, Stamp())
+    assert plain.finished == [] and plain.published  # still driving
 
 
 def test_first_curve_near_miss_finishes_instead_of_running_on():
@@ -885,3 +918,38 @@ def test_final_legs_speed_fits_the_wheel_rpm_clip():
     assert drive.FINAL_CAMERA_MAX_LINEAR_SPEED == pytest.approx(0.26)
     rpm = drive.FINAL_CAMERA_MAX_LINEAR_SPEED / (2 * math.pi * 0.027) * 60.0
     assert rpm < 100.0
+
+
+# --- ⑦ STATION curve hard stop ----------------------------------------------
+
+def station_curve_node(x, y, progress, hard):
+    """⑦ on ②'s geometry (same curve), robot at (x, y)."""
+    finished = []
+    extra = dict(
+        state=drive.DriveState.STATION_MOVE_FROM_WAYPOINT,
+        station_timeout=25.0, station_max_travel=0.85,
+        station_curve_linear_speed=0.20, station_curve_max_angular_z=0.50,
+        station_overshoot_tolerance=0.01, station_final_approach_enabled=False,
+        station_curve_hard_stop=hard, station_curve_brake_lead=0.017)
+    node = first_curve_node(x, y, progress=progress, **extra)
+    node._finish_station = lambda path_complete=False: finished.append(path_complete)
+    node.finished = finished
+    return node
+
+
+def test_station_curve_hard_stop_keeps_speed_then_stops_at_its_lead():
+    yaw = math.radians(-60.0)
+    # 5 cm before the target on its heading: full speed (old slowdown < 0.05)
+    x, y = 0.22 - 0.05 * math.cos(yaw), -0.19 - 0.05 * math.sin(yaw)
+    hard = station_curve_node(x, y, 105, True)
+    Drive._control_curve(hard, Stamp())
+    soft = station_curve_node(x, y, 105, False)
+    Drive._control_curve(soft, Stamp())
+    assert hard.published[-1].linear.x > 0.10 >= soft.published[-1].linear.x
+    # 1.5 cm short, heading 10 deg off (outside the 3 deg yaw tolerance):
+    # the hard stop still ends here instead of running on into the overshoot
+    x, y = 0.22 - 0.015 * math.cos(yaw), -0.19 - 0.015 * math.sin(yaw)
+    late = station_curve_node(x, y, 118, True)
+    late.current_yaw = math.radians(-50.0)
+    Drive._control_curve(late, Stamp())
+    assert late.finished == [True] and late.published == []

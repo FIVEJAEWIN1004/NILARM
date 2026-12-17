@@ -200,8 +200,32 @@ def load_store():
     return data
 
 
-def grid_slot_for_pixel(pixel, image_points):
-    """Map a detected pixel to one of nine cells inside the calibration box."""
+GRID_SIZE = base.SCREEN_GRID_SIZE
+
+
+def grid_slot_ids(size: int = GRID_SIZE) -> list[int]:
+    """Stored ids of a size x size grid (3: 1..9 as before, 5: 501..525)."""
+    first = 1 if size == 3 else size * 100 + 1
+    return list(range(first, first + size * size))
+
+
+def cell_number(slot: int) -> int:
+    """The number drawn on the screen (1..size*size)."""
+    return int(slot) % 100
+
+
+def grid_label(slot: int) -> str:
+    slot = int(slot)
+    if 1 <= slot <= 9:
+        return GRID_LABELS[slot - 1]
+    size, index = divmod(slot, 100)
+    row, column = divmod(index - 1, size)
+    return f"{row + 1}행 {column + 1}열"
+
+
+def grid_slot_for_pixel(pixel, image_points, size: int = GRID_SIZE):
+    """Map a detected pixel to a cell of the size x size grid inside the
+    calibration box: (stored id, label)."""
     points = np.asarray(image_points, dtype=float)
     low = np.min(points, axis=0)
     high = np.max(points, axis=0)
@@ -209,10 +233,10 @@ def grid_slot_for_pixel(pixel, image_points):
     if np.any(span <= 0.0):
         raise ValueError("영상 보정 영역의 크기가 올바르지 않습니다.")
     normalized = np.clip((np.asarray(pixel, dtype=float) - low) / span, 0.0, 1.0)
-    column = min(2, int(normalized[0] * 3.0))
-    row = min(2, int(normalized[1] * 3.0))
-    slot = row * 3 + column + 1
-    return slot, GRID_LABELS[slot - 1]
+    column = min(size - 1, int(normalized[0] * size))
+    row = min(size - 1, int(normalized[1] * size))
+    slot = grid_slot_ids(size)[row * size + column]
+    return slot, grid_label(slot)
 
 
 def save_residual(
@@ -223,14 +247,17 @@ def save_residual(
     world_residual,
     grasp_z_residual_m,
     grid_slot,
+    image_points=None,
 ):
+    """Save one screen-grid sample (replacing that cell). With image_points,
+    a new-grid sample also drops the old 3x3 samples inside its cell."""
     data = load_store()
     key = str(int(round(commanded_deg)))
     previous = data["angles"].get(key)
     saved_at = datetime.now(timezone.utc).isoformat()
     sample = {
         "grid_slot": int(grid_slot),
-        "grid_label": GRID_LABELS[int(grid_slot) - 1],
+        "grid_label": grid_label(grid_slot),
         "saved_at_utc": saved_at,
         "measured_offset_deg": float(measured_deg),
         "target_pixel_uv": [float(pixel[0]), float(pixel[1])],
@@ -248,6 +275,14 @@ def save_residual(
         item for item in samples
         if int(item.get("grid_slot", -1)) != int(grid_slot)
     ]
+    if image_points is not None and int(grid_slot) > 9:
+        samples = [
+            item for item in samples
+            if not (1 <= int(item.get("grid_slot", -1)) <= 9
+                    and grid_slot_for_pixel(item["target_pixel_uv"], image_points,
+                                            size=int(grid_slot) // 100)[0]
+                    == int(grid_slot))
+        ]
     samples.append(sample)
     samples.sort(key=lambda item: int(item["grid_slot"]))
 
@@ -375,11 +410,12 @@ def legacy_single_sample_main():
         completed_slots = sorted(
             int(item.get("grid_slot"))
             for item in stored_record.get("samples", [])
-            if 1 <= int(item.get("grid_slot", -1)) <= 9
+            if int(item.get("grid_slot", -1)) in grid_slot_ids()
         )
-        missing_slots = [slot for slot in range(1, 10) if slot not in completed_slots]
-        print(f"저장된 9점 칸: {completed_slots or '없음'}")
-        print(f"아직 필요한 칸: {missing_slots or '모두 완료'}")
+        missing_slots = [slot for slot in grid_slot_ids() if slot not in completed_slots]
+        print(f"저장된 {GRID_SIZE}x{GRID_SIZE} 칸: "
+              f"{[cell_number(s) for s in completed_slots] or '없음'}")
+        print(f"아직 필요한 칸: {[cell_number(s) for s in missing_slots] or '모두 완료'}")
 
         view_joints = camera_joints.copy()
         view_joints[0] = np.radians(target_joint1_deg)
@@ -419,7 +455,7 @@ def legacy_single_sample_main():
             selected, calibration["image_points"]
         )
         print(
-            f"현재 호박 화면 위치: {grid_slot}번 ({grid_label}). "
+            f"현재 호박 화면 위치: {cell_number(grid_slot)}번 ({grid_label}). "
             "SAVE하면 이 칸의 표본이 저장·교체됩니다."
         )
 
@@ -582,13 +618,14 @@ def legacy_single_sample_main():
                     multi.rotate_xy(total_local, measured_offset_deg),
                     current_z_offset,
                     grid_slot,
+                    calibration["image_points"],
                 )
                 print(
-                    f"{commanded_offset_deg:+.0f}도 {grid_slot}번 "
+                    f"{commanded_offset_deg:+.0f}도 {cell_number(grid_slot)}번 "
                     f"({grid_label}) 저장: local dx={total_local[0] * 1000:+.1f}, "
                     f"dy={total_local[1] * 1000:+.1f} mm, "
                     f"z={current_z_offset * 1000:+.1f} mm / "
-                    f"총 {record['sample_count']}/9점"
+                    f"표본 {record['sample_count']}개 (이 격자 {GRID_SIZE * GRID_SIZE}칸)"
                 )
                 break
             if command == "Q":

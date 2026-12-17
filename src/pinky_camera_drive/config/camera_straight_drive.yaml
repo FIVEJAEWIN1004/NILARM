@@ -4,28 +4,47 @@ camera_straight_drive:
     cmd_vel_topic: /cmd_vel
     odom_topic: /odom
 
-    # ① line follow (old 0.10); code ceiling 0.20.
-    linear_speed: 0.20
+    # ① line follow (old 0.10, then 0.20); code ceiling 0.26.
+    linear_speed: 0.26
     max_linear_speed: 0.10
     max_angular_speed: 0.15
     kp: 0.002
     steering_sign: -1.0
 
-    target_distance_m: 0.83
-    curve_target_x_m: 0.22
+    # ① stop distance: 0.83 at 0.20 m/s; 0.26 m/s slid 8 mm further -> 0.822,
+    # then 1 mm short of that on the field -> 0.821.
+    target_distance_m: 0.82
+    # ② end pose (2026-11-07: 0.22 -> 0.21 -> 0.20 m, -60 -> -70 -> -65 -> -70;
+    # 2026-11-08: 1 cm forward (= up, ①'s direction) -> 0.21, then 0.5 cm
+    # back -> 0.205; heading 3 deg left: -70 -> -67, then 1 deg right -> -68)
+    curve_target_x_m: 0.205
     curve_target_y_m: -0.19
-    curve_target_yaw_deg: -60.0
+    curve_target_yaw_deg: -68.0
     curve_position_tolerance_m: 0.02
     curve_yaw_tolerance_deg: 3.0
     curve_linear_speed: 0.04
-    # ② first-point curve only (old 0.04 / 0.15). Needs ~0.6 rad/s at the
-    # sharpest point at 0.10, so the turn cap (not the speed) limits there.
-    first_curve_linear_speed: 0.10
+    # ② first-point curve only (old 0.04 / 0.15, then 0.10 / 0.50 with the
+    # goal slowdown: ~5.6 s). 2026-11-07: ⑨'s hard stop at 0.15 m/s, turn
+    # cap 0.60 (the sharpest point, curvature ~6/m, limits there): ~2.5 s.
+    # The stop triggers first_curve_brake_lead_m early (⑨: 11 mm at 0.15);
+    # tune it with the measured ② stop pose (④⑤⑦ start from that pose).
+    # 2026-11-08: ②~⑦ at ⑨'s speed (user's call): 0.20 -> 0.15 m/s, turn cap
+    # 0.60 -> 0.50, brake lead 0.017 -> 0.011 (⑨'s measured lead at 0.15).
+    first_curve_linear_speed: 0.15  # 2026-11-07: 0.15 -> 0.20; 11-08: -> 0.15
     first_curve_max_angular_z: 0.50
+    first_curve_hard_stop: true
+    # 0.011 at 0.15 m/s; at 0.20 ~(0.20*0.05 + 0.20^2/4) / (0.15*0.05 + 0.15^2/4)
+    # x 0.011 = 0.017 (control/odom lag + wheel brake). Tune on the field.
+    first_curve_brake_lead_m: 0.011
     # ⑦ waypoint -> STATION curve only (old 0.04 / 0.15). It ends at the path
     # end (~27.5/19.2 cm, not 31/18); sim: that stop point moves < 3 mm.
-    station_curve_linear_speed: 0.10
+    # 2026-11-07: 0.10 -> 0.20 m/s with ②'s hard stop (no goal slowdown,
+    # the stop triggers station_curve_brake_lead_m early: 0.017 at 0.20,
+    # estimated like ②). Tune it with the measured STATION stop pose.
+    station_curve_linear_speed: 0.15  # 2026-11-08: ⑨'s speed (was 0.20)
     station_curve_max_angular_z: 0.50
+    station_curve_hard_stop: true
+    station_curve_brake_lead_m: 0.011  # ⑨'s lead at 0.15 (was 0.017 at 0.20)
     curve_min_linear_speed: 0.015
     curve_kp_position: 1.5
     curve_kp_yaw: 0.8
@@ -41,13 +60,29 @@ camera_straight_drive:
     test_forward_speed: 0.04
     test_forward_timeout_sec: 5.0
     test_forward_max_travel_m: 0.12
-    station_target_forward_m: 0.31
-    station_target_right_m: 0.18
-    station_target_yaw_deg: -70.0
-    station_direct_mode: false
-    waypoint_station_mode: true
-    station_direct_start_handle_m: 0.15
-    station_direct_end_handle_m: 0.10
+    # ⑦ STATION target from the settled pose after ⑤ (2026-11-07: 1 cm back,
+    # 2 cm left, 10 deg left; was 0.31 / 0.18 / -70; then 1 cm forward and
+    # 1 cm right, then 2 cm right and 1 cm back, as seen by Pinky standing at
+    # STATION (heading -60))
+    station_target_forward_m: 0.2879
+    station_target_right_m: 0.1533
+    station_target_yaw_deg: -64.0  # 2026-11-07: -70 ... -62 -> -67 -> -64
+    # 2026-11-08: ③ (3.5 s stop) then ONE curve to STATION instead of ④⑤⑥⑦
+    # (user's call; ~9 s -> ~7.5 s with ③). Same STATION: the target below is
+    # ④ 0.10 m + ⑤ 45 deg right + ⑦'s 0.2879 / 0.1533 / -64 composed. It runs
+    # on station_curve_* (0.15 m/s, turn cap 0.50, hard stop 11 mm).
+    # Back to ④⑤⑦: station_direct_mode false + waypoint_station_mode true.
+    station_direct_mode: true
+    waypoint_station_mode: false
+    station_direct_target_forward_m: 0.1820
+    station_direct_target_right_m: 0.3171
+    station_direct_target_yaw_deg: -118.0
+    # 2026-11-08 sim (20 Hz, turn cap 0.50): 0.15 / 0.10 ended 14.6 deg short of
+    # the STATION heading (the end turn too tight to follow); 0.12 / 0.25
+    # (straighter run-in) ends 7 mm / 3.3 deg off, ~3.8 s. These also shape ⑦
+    # in the ④⑤⑦ mode: going back to it, restore 0.15 / 0.10.
+    station_direct_start_handle_m: 0.12
+    station_direct_end_handle_m: 0.25
     station_waypoint_forward_m: 0.17
     station_waypoint_right_m: 0.00
     station_waypoint_yaw_deg: -25.0
@@ -60,16 +95,21 @@ camera_straight_drive:
     waypoint_test_forward_distance_m: 0.10
     # ④ 0.10 m straight (old: constant 0.04): ramp up 0.3 m/s^2 to 0.10, brake
     # to 0.02 at the target, heading held. Sim: same stop error as before.
-    waypoint_test_forward_speed: 0.10
-    waypoint_forward_accel: 0.3
+    # 2026-11-07: 0.10 -> 0.20 m/s, accel 0.3 -> 0.6 (at 0.3 the 10 cm
+    # peaks at 0.17): ~1.25 s -> ~0.75 s, still braking to 0.02 at the end.
+    waypoint_test_forward_speed: 0.15  # 2026-11-08: ⑨'s speed (was 0.20)
+    waypoint_forward_accel: 0.6
     waypoint_forward_min_speed: 0.02
     waypoint_test_forward_timeout_sec: 8.0
     waypoint_test_forward_max_travel_m: 0.22
     waypoint_test_rotate_deg: 45.0
     # ⑤ 45 deg turn (old: constant 0.15): ramp 1.0 rad/s^2 to 0.60, brake to
     # 0.08 at the target. Code ceiling 0.60.
-    waypoint_test_rotate_speed: 0.60
-    waypoint_rotate_accel: 1.0
+    # 2026-11-07: 2x (0.60 / 1.0 -> 1.20 / 2.0; at accel 1.0 the 45 deg only
+    # peaks at 0.88): ~1.8 s -> ~1.15 s, still braking to 0.08 at the angle.
+    # Code ceiling 1.20 rad/s (WAYPOINT_ROTATE_SPEED_LIMIT).
+    waypoint_test_rotate_speed: 0.50  # 2026-11-08: ⑨'s turn cap (was 1.20)
+    waypoint_rotate_accel: 2.0
     waypoint_rotate_min_speed: 0.08
     waypoint_test_rotate_timeout_sec: 8.0
     waypoint_test_rotate_max_deg: 50.0
@@ -91,9 +131,7 @@ camera_straight_drive:
     station_timeout_sec: 25.0
     station_max_travel_m: 0.85
     manual_station_departure: true
-    # pinky_drive_test (step_mode): run ①~⑦ without stopping (STATION always
-    # waits for ENTER), then stop before ⑩, ⑪, ⑫. 0 = stop before every leg.
-    step_from_leg: 10
+    # step_from_leg (pinky_drive_test's stops): competition.launch.py arg
     use_harvest_action: true
     harvest_target_count: 1
     next_stop_target_forward_m: 0.26   # 4 cm back from 0.30
@@ -126,8 +164,8 @@ camera_straight_drive:
     next_stop2_start_handle_m: 0.094
     next_stop2_end_handle_m: 0.094
     # ⑪ after ⑩: follow the left yellow line like ① for
-    # final_camera_distance_m, then ⑫. Code ceiling 0.26 m/s (was 0.20 / 0.45 m).
-    final_camera_distance_m: 0.425
+    # final_camera_distance_m, then wait for the defect loads (DEFECT_LOAD_WAIT, after an early departure), then ⑫. Code ceiling 0.26 m/s (was 0.20 / 0.45 m).
+    final_camera_distance_m: 0.625
     final_camera_linear_speed: 0.26
     # ⑪ start without a line: stay stopped and wait this long for a fit
     # (blur after ⑩ / adaptive HSV settling), then drive on holding heading.
@@ -139,7 +177,7 @@ camera_straight_drive:
     camera_line_loss_hold_sec: 1.0
     # ⑫ after ⑪: odom straight holding ⑫'s start heading, same speed as ⑪,
     # then FINAL_REACHED. Timeout = FAULT (e.g. wheels blocked).
-    final_straight_distance_m: 0.425
+    final_straight_distance_m: 0.225
     final_straight_linear_speed: 0.26
     final_straight_timeout_sec: 8.0
     target_x: 320.0
@@ -151,12 +189,12 @@ camera_straight_drive:
     roi_left_ratio: 0.0
     roi_right_ratio: 0.70
 
-    yellow_h_low: 22
-    yellow_h_high: 32
-    yellow_s_low: 111
-    yellow_s_high: 191
-    yellow_v_low: 130
-    yellow_v_high: 200
+    yellow_h_low: 20
+    yellow_h_high: 31
+    yellow_s_low: 50
+    yellow_s_high: 117
+    yellow_v_low: 181
+    yellow_v_high: 246
     # HSV found no line in a frame -> retry the same fit on a Lab mask:
     # b* >= b_low (yellowness, little shadow/glare effect), a* <= a_high (not
     # orange/red). Log shows "yellow line source: LAB" when it takes over.
@@ -180,5 +218,6 @@ camera_straight_drive:
 
     frame_timeout_sec: 0.5
     odom_timeout_sec: 0.5
+    odom_wait_timeout_sec: 3.0
     control_rate_hz: 20.0
     frame_log_interval_sec: 5.0

@@ -15,9 +15,9 @@ KSAM 대회용 **호박 수확 로봇** (ROS 2 Jazzy).
   └─ nilarm-start (사이드카)
        1) scripts/start_remote_harvest.sh → SSH → [노트북] scripts/run_harvest_server.sh start
        2) 준비 확인: drive 노드 1개, /camera_drive/enable, /camera/image/compressed, /odom, /harvest 서버 1개
-       3) 모두 OK이면 /harvest/prescan 요청(백그라운드, 실패해도 출발엔 영향 없음)
+       3) /camera_drive/enable true → 주행 시작 (준비 확인이 하나라도 실패하면 정지 유지)
+       4) 주행 노드가 enable 되는 순간 직접 /harvest/prescan 요청 (Pinky 먼저 출발, 실패해도 주행엔 영향 없음)
           → 노트북 OMX가 Pinky 주행 중에 스캔하고, 스캔이 끝나면 중앙 자세로 대기
-       4) /camera_drive/enable true → 주행 시작 (준비 확인이 하나라도 실패하면 정지 유지)
   STATION 도착 → /harvest goal → 대기 중인 pre-scan 결과로 바로 수확 (없거나 실패/만료면 기존 스캔→수확)
 ```
 
@@ -64,10 +64,11 @@ KSAM 대회용 **호박 수확 로봇** (ROS 2 Jazzy).
 
 ### `arm_control_pkg` — OMX 팔 수확 (노트북)
 `pumpkin_harvest/`가 실제 코드:
-- `harvest_action_server.py` — `/harvest` 서버. goal 수락 후에야 OMX/YOLO 스택을 import해서 `v5.run_harvest()` 호출. 파라미터 `harvest_all_detected` (대회에선 `true`: 감지된 익은 호박 전부 수확해야 성공).
+- `harvest_action_server.py` — `/harvest` 서버. goal 수락 후에야 OMX/YOLO 스택을 import해서 `v5.run_harvest()` 호출. 파라미터 `harvest_all_detected` (대회에선 `true`: 감지된 익은 호박 전부 수확해야 성공). `harvest_version` 5(7회, v5) / 8(8회, `harvest_8th.py`); `ksam_nilarm_8th`·`ksam_nilarm_ready`는 8을 보냄.
 - `prescan.py` — pre-scan 조정기. `run_harvest`를 별도 스레드에서 돌리다가 스캔과 수확 사이(`before_harvest` 훅)에서 /harvest goal을 기다림. 결과는 한 번만 사용, 미사용 시 `prescan_ready_timeout_sec`(기본 180초) 후 만료, OMX 사용은 lock으로 하나만.
 - `fake_harvest_action_server.py` — 하드웨어 없는 테스트용 서버 (`ros2 run arm_control_pkg fake_harvest_server`).
 - 수확 파이프라인 (import 체인): `..._to_bin_v5.py`(대회 출력 `A-N / B-N`, +Y=A/−Y=B) → `v4`(팔 속도 1.5배) → `v2`(바구니까지 전체 자동) → `pumpkin_auto_scan_count_orange_harvest.py`(joint1 전체 스캔·개수 세기·주황 분류) → `pumpkin_detected_approach_validation.py`, `pumpkin_multiangle_approach_validation.py`, `pumpkin_orange_auto_grasp_validation.py`(접근·파지 공통 로직).
+- 8회: `harvest_8th.py` = v5 + 초록(불량) 호박을 불량 적재함(`pumpkin_defect_bin_pose.json`, `tools.pumpkin_new_bin_pose_teach --defect`로 티칭)에 적재. v5는 7회 그대로.
 - `arm_camera.py` — OMX 팔 카메라(Innomaker)를 `/dev/videoN` 번호가 아니라 V4L2 이름/capability로 찾음. **노트북 내장 카메라로 절대 fallback 하지 않음.**
 - `runtime_paths.py` — YOLO 모델(`src/vision_pkg/models/nil_pumpkin.pt` 등) 경로 탐색.
 - `*.json` — 캘리브레이션 결과(픽셀→팔 평면 9점, 각도별 XY 잔차, 파지 자세, 바구니 자세). 실물 측정값이니 손으로 바꾸지 말 것.

@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
 # PINKY: 7th KSAM match command (`ksam_nilarm_7th`, linked by setup_pinky.sh).
 # Before the normal `nilarm` match flow it makes the LAPTOP run the newest arm
-# code and start the OMX pre-scan, in ONE SSH call (run_harvest_server.sh
-# match): build/restart only when the arm sources changed (or the running
-# server is gone or rejects the pre-scan). Only when the /harvest server is up
+# code, in ONE SSH call (run_harvest_server.sh match): build/restart only when
+# the arm sources changed (or the running server is gone). Pinky departs
+# first; the drive node asks for the OMX pre-scan the moment it is armed. Only when the /harvest server is up
 # does it exec this repo's `nilarm` (DISABLED drive, nilarm-start checks, then
 # /camera_drive/enable). Any failure: exit non-zero, Pinky never starts.
 # Laptop: the machine this SSH session came from (any Wi-Fi), else the address
 # in <repo>/.nilarm_remote_env; its host key is known_hosts "nilarm-laptop"
 # (scripts/setup_remote_harvest.sh).
 #   ksam_nilarm_7th [competition.launch.py args]
-#   ksam_nilarm_7th --warmup   (= ksam_nilarm_ready: laptop server only, no arm motion)
+#   ksam_nilarm_7th --warmup   (laptop server only, no arm motion)
+# ksam_nilarm_8th runs this same flow with NILARM_HARVEST_VERSION=8 (the laptop
+# arm also loads green pumpkins into the defect bin).
 repo="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 export ROS_DOMAIN_ID=99
-say() { echo "[KSAM 7TH] $*"; }
+version="${NILARM_HARVEST_VERSION:-5}"
+name="${NILARM_KSAM_NAME:-ksam_nilarm_7th}"
+tag="KSAM ${name##*_}"; tag="${tag^^}"
+say() { echo "[${tag}] $*"; }
 fail() {
-    echo "[KSAM 7TH] 실패: $*" >&2
-    echo "[KSAM 7TH] Pinky 주행을 시작하지 않습니다." >&2
+    echo "[${tag}] 실패: $*" >&2
+    echo "[${tag}] Pinky 주행을 시작하지 않습니다." >&2
     exit 1
 }
 
@@ -38,7 +43,7 @@ runner="\$HOME/${NILARM_LAPTOP_REPO:-NILARM}/scripts/run_harvest_server.sh"
 
 laptop() {  # $1 = runner command, $2 = timeout s; 0 ok, 127 workspace missing, else failed
     timeout "$2" ssh "${ssh_opts[@]}" "${target}" \
-        "[ -f \"${runner}\" ] || exit 127; ROS_DOMAIN_ID=${ROS_DOMAIN_ID} bash \"${runner}\" $1"
+        "[ -f \"${runner}\" ] || exit 127; ROS_DOMAIN_ID=${ROS_DOMAIN_ID} NILARM_HARVEST_VERSION=${version} bash \"${runner}\" $1"
 }
 
 # Standby: ksam_nilarm_ready's Pinky launch, drive DISABLED, all checks passed.
@@ -86,23 +91,34 @@ if [[ "$1" == "--warmup" ]]; then  # ksam_nilarm_ready: arm stays still, drive D
     pid=$!
     set +m
     echo "${pid}" >"${standby_pid_file}"
+    echo "${version}" >"${standby_pid_file}.version"  # its laptop harvest_version
     if ! NILARM_REMOTE_HARVEST=0 NILARM_LAUNCH_PID="${pid}" NILARM_ARM=0 "${scripts}/nilarm-start"; then
         stop_standby
         fail "Pinky 점검 실패 (위 NOT STARTED 확인, log ${standby_log})"
     fi
-    say "준비 완료: Pinky 정지 상태로 대기 중. ksam_nilarm_7th 를 실행하면 바로 출발합니다"
+    say "준비 완료: Pinky 정지 상태로 대기 중. ${name} 를 실행하면 바로 출발합니다"
     exit 0
 fi
 
 if pid="$(standby_pid)"; then
-    if (( $# )); then
-        stop_standby  # launch args given: start a fresh launch below
+    if (( $# )) || [[ "$(cat "${standby_pid_file}.version" 2>/dev/null || echo 5)" != "${version}" ]]; then
+        # launch args given, or ready was run for the other match version
+        # (its laptop server runs the other arm code): start fresh below
+        stop_standby
     else
-        # Ready ran build/server/launch/checks: no SSH, pre-scan first, arm.
-        say "대기 중인 Pinky launch 사용 (pid ${pid}): 점검 후 바로 출발"
+        # Ready ran build/server/launch/checks: no SSH, no CLI checks, arm at
+        # once (the drive node re-checks /harvest and asks for the pre-scan).
+        say "대기 중인 Pinky launch 사용 (pid ${pid}): 바로 출발"
         trap 'kill -INT -- "-${pid}" 2>/dev/null' INT TERM  # Ctrl+C = stop everything
-        NILARM_FAST=1 NILARM_REMOTE_HARVEST=0 NILARM_LAUNCH_PID="${pid}" "${scripts}/nilarm-start" \
-            || fail "출발 점검 실패 (Pinky는 정지 상태로 대기 중; Ctrl+C 없이 다시 실행 가능)"
+        if [[ "${NILARM_GO_ON_ENTER:-0}" == "1" ]]; then
+            # ksam_check: arm on Enter, the enable service already found
+            (source "${scripts}/nilarm_env.sh" >/dev/null 2>&1 \
+                && exec python3 "${scripts}/ksam_go") \
+                || fail "출발하지 않음 (Pinky는 정지 상태로 대기 중; ${name} 로 다시 출발 가능)"
+        else
+            NILARM_FAST=1 NILARM_REMOTE_HARVEST=0 NILARM_LAUNCH_PID="${pid}" "${scripts}/nilarm-start" \
+                || fail "출발 점검 실패 (Pinky는 정지 상태로 대기 중; Ctrl+C 없이 다시 실행 가능)"
+        fi
         say "비상 정지: 이 터미널에서 Ctrl+C"
         tail -n 0 -f --pid="${pid}" "${standby_log}"
         while kill -0 "${pid}" 2>/dev/null; do sleep 0.2; done
@@ -111,13 +127,10 @@ if pid="$(standby_pid)"; then
     fi
 fi
 
-say "노트북 로봇팔 서버 + prescan 준비 (${target}; 코드가 바뀌었으면 빌드/재시작)"
-# The pre-scan starts here, while Pinky launches and runs its checks.
-# nilarm-start must then not ask again: a second request restarts the scan.
+say "노트북 로봇팔 서버 준비 (${target}; 코드가 바뀌었으면 빌드/재시작)"
 laptop match 900
 case $? in
-    0) export NILARM_PRESCAN=0 ;;
-    3) say "prescan 요청 실패: Pinky 점검 후 nilarm-start가 다시 요청합니다" ;;
+    0) ;;
     127) fail "노트북 NILARM 작업공간 없음 (~/${NILARM_LAPTOP_REPO:-NILARM})" ;;
     255) fail "노트북 SSH 연결 실패/끊김 (${target}; Wi-Fi/키/노트북 확인)" ;;
     *) fail "노트북 빌드 또는 수확 서버 준비 실패 (위 FAIL 확인)" ;;
@@ -125,7 +138,7 @@ esac
 say "/harvest 서버 준비 완료"
 
 say "Pinky competition launch 시작"
-say "prescan 요청 및 주행 안전 게이트 대기"
+say "주행 안전 게이트 대기 (Pinky 출발 후 로봇팔 prescan)"
 # /harvest was just ensured above: skip nilarm-start's second SSH ensure
 # (it still requires exactly 1 /harvest server before arming).
 export NILARM_REMOTE_HARVEST=0

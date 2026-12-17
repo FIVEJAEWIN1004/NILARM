@@ -4,8 +4,9 @@
 # no /harvest server, no pre-scan. Step mode: Pinky stops after every leg
 # (①, ②, ④, ⑤, ⑦ STATION, ⑨, ⑩, ⑪) and ENTER in this terminal starts the next.
 # Ctrl+C = stop everything. Continuous run: pinky_drive_test step_mode:=false
+# Only from leg N on: pinky_drive_test step_from_leg:=10
 #   pinky_drive_test [competition.launch.py args]
 repo="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 echo "[DRIVE TEST] 주행 단독 테스트 (노트북/로봇팔 없음). 단계마다 정지, ENTER = 다음 단계"
 NILARM_DRIVE_ONLY=1 exec "${repo}/src/nilarm_bringup/scripts/nilarm" \
-    use_harvest_action:=false step_mode:=true "$@"
+    use_harvest_action:=false step_mode:=true step_from_leg:=0 "$@"

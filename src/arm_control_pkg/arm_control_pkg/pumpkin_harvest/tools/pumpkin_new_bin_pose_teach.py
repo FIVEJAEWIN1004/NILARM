@@ -8,6 +8,7 @@ does not automatically move to the bin or to park.
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -16,7 +17,10 @@ import numpy as np
 from omx_f import OmxFollower
 
 
-OUTPUT_PATH = Path(__file__).resolve().parent.parent.joinpath("pumpkin_new_bin_pose.json")
+# --defect: the 8th KSAM defect (green pumpkin) bin, used by harvest_8th.
+OUTPUT_PATH = Path(__file__).resolve().parent.parent.joinpath(
+    "pumpkin_defect_bin_pose.json" if "--defect" in sys.argv[1:]
+    else "pumpkin_new_bin_pose.json")
 JOINT_NAMES = ("joint1", "joint2", "joint3", "joint4", "joint5")
 MIN_POSE_DIFFERENCE_DEG = 1.0
 LARGE_STAGE_CHANGE_DEG = 45.0
@@ -62,10 +66,50 @@ def joint_limit_warnings(arm: OmxFollower, joints: np.ndarray, label: str):
     return warnings
 
 
-def main() -> None:
+PLUS_MID_PATH = Path(__file__).resolve().parent.parent.joinpath(
+    "pumpkin_plus_mid_pose.json")
+
+
+def teach_plus_mid() -> None:
+    """--plus-mid: the via pose a plus-side pumpkin is carried through
+    between its fold and the bin hover (v4 plus_side_mid_pose)."""
     arm = None
     try:
-        print("새 적재함 자세 티칭 전용 프로그램입니다.")
+        print("플러스 중간 자세 티칭입니다. 저장 파일:", PLUS_MID_PATH.name)
+        print("자동 이동·그리퍼 동작은 하지 않습니다.")
+        arm = OmxFollower().connect()
+        joints, pose = teach_pose(
+            arm,
+            "플러스 중간 자세",
+            (
+                "플러스 쪽 호박을 들고 적재함으로 갈 때 지나갈 자세입니다.",
+                "호박을 쥔 상태라고 가정하고 Pinky 위를 충분히 높게 넘도록 맞추세요.",
+            ),
+        )
+        if input("이 자세를 저장하려면 SAVE 입력 (취소 Q): ").strip().upper() != "SAVE":
+            print("저장하지 않았습니다.")
+            return
+        PLUS_MID_PATH.write_text(json.dumps({
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "joints_rad": joints.tolist(),
+            "joints_deg": np.degrees(joints).tolist(),
+            "tool_pose": pose.tolist(),
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"플러스 중간 자세를 저장했습니다: {PLUS_MID_PATH}")
+        print("지우면 다시 자동 계산한 중간 자세를 씁니다.")
+    finally:
+        if arm is not None:
+            arm.disconnect()
+            print("로봇팔 연결을 종료했습니다.")
+
+
+def main() -> None:
+    if "--plus-mid" in sys.argv[1:]:
+        teach_plus_mid()
+        return
+    arm = None
+    try:
+        print("새 적재함 자세 티칭 전용 프로그램입니다. 저장 파일:", OUTPUT_PATH.name)
         print("호박 없이 실행하고, 적재함과 로봇 주변의 장애물을 치우세요.")
         print("자동 이동·그리퍼 동작은 하지 않습니다.")
         print("OMX 로봇팔에 연결합니다.")

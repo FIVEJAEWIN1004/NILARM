@@ -133,41 +133,12 @@ def test_gives_up_when_launch_is_gone(tmp_path):
     assert result.returncode == 1 and enables == []
 
 
-# --- OMX pre-scan request (parallel to Pinky departure) ----------------------
+# --- pre-scan: the drive node asks for it on enable, never this script ------
 
-def prescans(result):
-    return [c for c in result.calls
-            if c.startswith('ros2 service call /harvest/prescan')]
-
-
-def test_ready_requests_one_prescan_after_checks_and_still_enables(tmp_path):
+def test_never_requests_prescan_itself(tmp_path):
     result, enables, ssh = run(tmp_path)
     assert result.returncode == 0 and len(enables) == 1
-    assert len(prescans(result)) == 1
-    calls = result.calls
-    last_check = max(i for i, c in enumerate(calls) if c.startswith('ros2 action info'))
-    assert calls.index(prescans(result)[0]) > last_check  # only after readiness
-    enable = next(i for i, c in enumerate(calls) if '/camera_drive/enable' in c and 'call' in c)
-    assert calls.index(prescans(result)[0]) < enable  # arm first, then Pinky departs
-    assert 'pre-scan: OMX scanning' in result.stdout
-
-
-def test_prescan_failure_never_blocks_the_normal_start(tmp_path):
-    result, enables, ssh = run(tmp_path, STUB_PRESCAN_OK='0')
-    assert result.returncode == 0 and len(enables) == 1
-    assert 'pre-scan: not started' in result.stdout
-
-
-def test_prescan_can_be_disabled(tmp_path):
-    result, enables, ssh = run(tmp_path, NILARM_PRESCAN='0')
-    assert result.returncode == 0 and len(enables) == 1
-    assert prescans(result) == []
-
-
-@pytest.mark.parametrize('missing', [{'STUB_CAMERA': '0'}, {'STUB_HARVEST': '0'}])
-def test_not_ready_never_requests_prescan(tmp_path, missing):
-    result, enables, ssh = run(tmp_path, STUB_SSH_STARTS_SERVER='0', **missing)
-    assert result.returncode == 1 and enables == [] and prescans(result) == []
+    assert not any('/harvest/prescan' in c for c in result.calls)
 
 
 # --- laptop runner: never a second server -----------------------------------
@@ -220,23 +191,14 @@ def test_runner_pattern_matches_real_server_command_lines():
 
 # --- NILARM_FAST=1: ksam_nilarm_7th on the checked standby launch -----------
 
-def test_fast_prescans_first_skips_checks_then_enables(tmp_path):
+def test_fast_skips_the_cli_checks_and_enables_at_once(tmp_path):
     result, enables, ssh = run(tmp_path, NILARM_FAST='1', NILARM_REMOTE_HARVEST='0')
     assert result.returncode == 0 and len(enables) == 1, result.stderr
-    assert result.calls[0].startswith('ros2 service call /harvest/prescan')  # arm first
-    assert not any(c.startswith(('ros2 node', 'ros2 topic', 'ros2 action')) for c in result.calls)
-    assert len(prescans(result)) == 1 and ssh == []
+    assert result.calls[0].startswith('ros2 service call /camera_drive/enable')
+    assert ssh == []
 
 
-def test_fast_prescan_failure_runs_full_checks_and_never_prescans_twice(tmp_path):
+def test_fast_stops_when_the_launch_is_gone(tmp_path):
     result, enables, ssh = run(tmp_path, NILARM_FAST='1', NILARM_REMOTE_HARVEST='0',
-                               STUB_PRESCAN_OK='0')
-    assert result.returncode == 0 and len(enables) == 1
-    assert any(c.startswith('ros2 action info') for c in result.calls)
-    assert len(prescans(result)) == 1
-
-
-def test_fast_prescan_failure_and_not_ready_never_enables(tmp_path):
-    result, enables, ssh = run(tmp_path, NILARM_FAST='1', NILARM_REMOTE_HARVEST='0',
-                               STUB_PRESCAN_OK='0', STUB_HARVEST='0')
+                               NILARM_LAUNCH_PID='999999999')
     assert result.returncode == 1 and enables == []

@@ -10,16 +10,20 @@
 #            start the current code, wait until /harvest has exactly 1 server
 #   prescan: ask the running server for an OMX pre-scan (/harvest/prescan)
 #   match:   ksam_nilarm_7th's one call: build only if sources changed, reuse the
-#            running server if it predates no source change and accepts the
-#            pre-scan, else restart it (READY from its log) and pre-scan again.
-#            exit 0 = server + pre-scan ok, 3 = server ok but pre-scan failed
+#            running server if it predates no source change and is on the
+#            /harvest graph, else restart it (READY from its log). No pre-scan:
+#            Pinky's drive node asks for it the moment it is armed.
 #   warmup:  ksam_nilarm_ready: build if changed, fresh server, no pre-scan
+# NILARM_HARVEST_VERSION (default 5 = 7th KSAM; ksam_nilarm_8th sends 8): the
+# server's harvest_version; match restarts a running server of another version.
 # Log: <repo>/.nilarm_logs/harvest_server.log, PID: harvest_server.pid (git-ignored)
 repo="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 log_dir="${repo}/.nilarm_logs"
 log="${log_dir}/harvest_server.log"
 pid_file="${log_dir}/harvest_server.pid"
 domain="${ROS_DOMAIN_ID:-99}"
+version="${NILARM_HARVEST_VERSION:-5}"
+version_file="${log_dir}/harvest_server.version"
 
 server_pids() {
     pgrep -f -- 'pumpkin_harvest\.harvest_action_server|/harvest_action_server( |$)'
@@ -51,15 +55,17 @@ start_server() {
         echo "FAIL: no desktop X display for the OpenCV scan window; log in on the laptop"
         return 1
     }
-    echo "=== $(date '+%F %T') start (DISPLAY=${DISPLAY}, ROS_DOMAIN_ID=${domain})" >>"${log}"
+    echo "=== $(date '+%F %T') start (DISPLAY=${DISPLAY}, ROS_DOMAIN_ID=${domain}, harvest_version ${version})" >>"${log}"
     # 9>&- : the long-running server must not keep holding the start lock.
     setsid nohup bash -c 'cd "$1" && source scripts/activate_pumpkin_harvest.sh \
         && export ROS_DOMAIN_ID="$2" \
         && exec python3 -m arm_control_pkg.pumpkin_harvest.harvest_action_server \
-           --ros-args -p harvest_all_detected:=true' _ "${repo}" "${domain}" \
+           --ros-args -p harvest_all_detected:=true -p harvest_version:="$3"' \
+        _ "${repo}" "${domain}" "${version}" \
         >>"${log}" 2>&1 </dev/null 9>&- &
     pid=$!
     echo "${pid}" >"${pid_file}"
+    echo "${version}" >"${version_file}"
     # Only catches an immediate crash (import/env); READY is then polled.
     sleep "${NILARM_HARVEST_SETTLE_SEC:-1}"
     if ! kill -0 "${pid}" 2>/dev/null; then
@@ -132,6 +138,7 @@ prescan_request() {  # $1 = timeout s; prints the server's message
 
 newer_src() {  # prints a server source/env file changed after file $1 (none: empty)
     (cd "${repo}" && find src/arm_control_pkg src/interfaces_pkg src/vision_pkg/models \
+        src/vision_pkg/vision_pkg \
         scripts/activate_pumpkin_harvest.sh \
         -type f -newer "$1" -not -path '*/__pycache__/*' -not -path '*/.pytest_cache/*' \
         -not -path '*/test/*' -print -quit 2>/dev/null)
@@ -200,16 +207,16 @@ match)
     build_if_changed || exit 1
     pids="$(server_pids)"
     if [[ -n "${pids}" && "${pids}" == "$(cat "${pid_file}" 2>/dev/null)" \
-          && -z "$(newer_src "${pid_file}")" ]]; then
-        echo "reusing harvest server pid ${pids} (no source change since start)"
-        prescan_request "${NILARM_REUSE_PRESCAN_SEC:-6}" && exit 0
-        echo "reused server did not accept the pre-scan: restarting it"
+          && -z "$(newer_src "${pid_file}")" \
+          && "$(cat "${version_file}" 2>/dev/null || echo 5)" == "${version}" ]]; then
+        echo "reusing harvest server pid ${pids} (harvest_version ${version}, no source change since start)"
+        NILARM_HARVEST_READY_SEC="${NILARM_REUSE_READY_SEC:-6}" wait_harvest_ready && exit 0
+        echo "reused server is not on the /harvest graph: restarting it"
     fi
     stop_server || exit 1
     log_size="$(stat -c %s "${log}" 2>/dev/null || echo 0)"
     start_server || exit 1
     wait_log_ready "${log_size}" || exit 1
-    prescan_request 15 || exit 3
     ;;
 warmup)
     # Before the match, on the match Wi-Fi: always a fresh server (a reused

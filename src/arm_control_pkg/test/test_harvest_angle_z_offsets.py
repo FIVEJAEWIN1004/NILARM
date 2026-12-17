@@ -12,6 +12,14 @@ from arm_control_pkg.pumpkin_harvest import (
 )
 
 
+@pytest.fixture(autouse=True)
+def no_field_z_trims(monkeypatch):
+    """These check the calibration values alone; the field trims (on top of
+    them) have their own test in test_departure_signal_gate."""
+    monkeypatch.setattr(harvest, "GRASP_Z_TRIM_M", 0.0)
+    monkeypatch.setattr(harvest, "ANGLE_GRASP_Z_TRIM_M", {})
+
+
 def make_target():
     return {
         "planned_grasp_z": 0.100,

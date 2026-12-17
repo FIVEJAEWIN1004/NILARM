@@ -12,8 +12,10 @@ hover; the experimental non-last path can continue directly from there.
 
 from __future__ import annotations
 
+import json
 import math
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -74,12 +76,77 @@ MIN_ROTATION_DURATION_SEC = 2.0
 # above it now. Power trip (servos go limp, arm drops) -> step back down:
 # 25 = +4 %, 28 = +10 %, 32 = +18 % (28 and 32 ran clean), 40 = +32 % on
 # acceleration-bound moves vs 23. Trip -> back to 32.
-MOTION_ACCEL = 40
+# 2026-11-08: every profile velocity below x SPEED_SCALE (user's call; 1.0 =
+# the measured set: 140 was what joint1 really follows loaded, so above it
+# the servo may lag / overshoot again - re-measure with
+# tools.arm_vibration_measure). Capped at the Velocity Limit 265.
+# 2026-11-08: x1.4 again (1.3 -> 1.82), with every profile acceleration
+# x ACCEL_SCALE 1.4 (user's call; untested). Power trip / flung pumpkin /
+# [미끄러짐] logs -> ACCEL_SCALE back to 1.0 first.
+SPEED_SCALE = 1.82
+ACCEL_SCALE = 1.4
+# 2026-11-08: x1.3 more on top of ACCEL_SCALE for the scan ("empty" + scan
+# joint1), the carry to the bin hover ("held" / "held_plus") and the empty
+# arm to the next pumpkin ("transit") (user's call; untested). Trip / flung
+# pumpkin / [미끄러짐] -> back to 1.0.
+PHASE_ACCEL_SCALE = 1.3
+# 2026-11-10 (user): the scan moves and the move to the first view x1.3
+# (speed and acceleration). The speed is capped by the Velocity Limit 265
+# (255 -> 265: joint1 under load tops out lower anyway), so the gain is
+# mostly the acceleration. Settle timeouts / trip -> 1.0.
+SCAN_SPEED_SCALE = 1.3  # 2026-11-10: x1.3 (the later x1.2 rolled back for the scan, user)
+# 2026-11-10 (user): every move after the scan x1.5 (speed and acceleration):
+# to the pumpkin, the descent, the lift and the carry to the bin hover
+# (TRANSIT_*, PLUS_SIDE_HELD_ACCEL, FAST_DESCENT_*, FINAL_DESCENT_ACCEL). Not
+# the release (held_plus_drop / held_slow) nor the scan / park. The speed is
+# capped at the Velocity Limit 265, so the gain is the acceleration.
+# Trip / flung pumpkin / [미끄러짐] -> 1.0.
+POST_SCAN_SPEED_SCALE = 1.5 * 1.5 * 1.2 * 1.5 * 1.2 * 1.2  # 2026-11-10: x1.5, x1.5, x1.2, x1.5, x1.2, x1.2 (user)
+
+
+def scaled_velocity(units: float) -> int:
+    return int(min(265, round(units * SPEED_SCALE)))
+
+
+def scaled_accel(units: float) -> int:
+    return int(round(units * ACCEL_SCALE))
+
+
+MOTION_ACCEL = scaled_accel(40 * PHASE_ACCEL_SCALE)  # "empty" (scan)
+
+
 # Profile Velocity (1.374 deg/s per unit): 200 = 274.8 deg/s (130, 170 ran
 # clean). XL430-W250 joints: Velocity Limit 265, ~57 rpm (249) unloaded at
 # 12 V, so loaded they may lag here -> back to 170.
-MOTION_VELOCITY = 200
+MOTION_VELOCITY = scaled_velocity(200)
 MOTION_SPEEDUP = 6.0  # quintic moves: duration / 6, floored at the profile
+# Carrying the pumpkin to the bin ("held") and the empty arm's moves after a
+# release / to the next pumpkin ("transit"): most are acceleration-bound
+# (76 deg: 0.61 s at 40), so these raise it (60: ~18 % shorter) and the
+# velocity to the scan joint1's 250 (343 deg/s, below the Velocity Limit
+# 265). The scan ("empty") and the descent to grasp keep 200 / 40. Power
+# trip or a pumpkin flung from the gripper -> back to 200 / 40.
+# 2026-11-07: raised to the Velocity Limit 265 (364 deg/s; XL430 tops out
+# near 340 anyway), then accel 80 -> 160 (3434 deg/s^2; accel-bound moves
+# ~30 % shorter than at 80). Untested above 250 / 60.
+# 2026-11-07 vibration log: under load joint1 really tops out at ~190-200
+# deg/s, not the 346 commanded at 265: it lagged 44 deg when the stream
+# ended, then overshot ~1.9 deg and rang. 140 (183 deg/s at 95 %) is what it
+# can follow, so it brakes on our trapezoid (real time about the same).
+REAL_SPEED_VELOCITY = scaled_velocity(140)
+TRANSIT_VELOCITY = scaled_velocity(140 * POST_SCAN_SPEED_SCALE)  # was REAL_SPEED_VELOCITY
+TRANSIT_ACCEL = scaled_accel(175 * PHASE_ACCEL_SCALE * POST_SCAN_SPEED_SCALE)  # 2026-11-07: 160 -> 175
+# Straight down from the stop above the pumpkin to +30 mm, and the +40 mm
+# lift after the grasp: very fast (2026-11-07, untested). The last 30 mm
+# down stays on "descent" (200 / 40).
+# The descent to grasp is not POST_SCAN_SPEED_SCALE'd (2026-11-10, user:
+# rolled back); the +40 mm lift is ("lift" below).
+FAST_DESCENT_VELOCITY = REAL_SPEED_VELOCITY
+FAST_DESCENT_ACCEL = scaled_accel(175)  # 2026-11-07: 200 -> 175
+# The last 30 mm down to the grasp ("descent"; was MOTION_ACCEL 40, shared
+# with the scan's "empty", which keeps 40).
+FINAL_DESCENT_ACCEL = scaled_accel(80)
+PLUS_SIDE_HELD_ACCEL = TRANSIT_ACCEL  # 2026-11-07: 120 -> 175; "held_plus": plus side carry (drop: held_plus_drop)
 MOTION_LOADS = {
     # load: (speedup, Profile Velocity, Profile Acceleration)
     # 4.0: 130 = 178.6 deg/s, 494 deg/s^2 (was 2.97 / 90 = 123.7 deg/s).
@@ -87,11 +154,34 @@ MOTION_LOADS = {
     # The descent to grasp runs on the same fast profile (was 1.0 / 30 / 10);
     # its quintic still ends at zero speed on the pumpkin.
     "empty": (MOTION_SPEEDUP, MOTION_VELOCITY, MOTION_ACCEL),
-    "held": (MOTION_SPEEDUP, MOTION_VELOCITY, MOTION_ACCEL),
-    "descent": (MOTION_SPEEDUP, MOTION_VELOCITY, MOTION_ACCEL),
+    "held": (MOTION_SPEEDUP, TRANSIT_VELOCITY, TRANSIT_ACCEL),
+    # Plus-side pumpkin (joint1 > 0 at the grasp) carried over Pinky: the
+    # same moves at PLUS_SIDE_HELD_ACCEL (2026-11-07; now equal to TRANSIT_ACCEL).
+    "held_plus": (MOTION_SPEEDUP, TRANSIT_VELOCITY, PLUS_SIDE_HELD_ACCEL),
+    "transit": (MOTION_SPEEDUP, TRANSIT_VELOCITY, TRANSIT_ACCEL),
+    "descent": (MOTION_SPEEDUP, MOTION_VELOCITY, FINAL_DESCENT_ACCEL),
+    # stop above the pumpkin -> +30 mm, and the +40 mm lift (see FAST_DESCENT_*)
+    "descent_fast": (MOTION_SPEEDUP, FAST_DESCENT_VELOCITY, FAST_DESCENT_ACCEL),
+    # the +40 mm lift after the grasp: descent_fast x POST_SCAN_SPEED_SCALE
+    "lift": (MOTION_SPEEDUP, TRANSIT_VELOCITY,
+             scaled_accel(175 * POST_SCAN_SPEED_SCALE)),
+    # FOLDED -> first scan view: descent_fast's profile x SCAN_SPEED_SCALE
+    "first_view": (MOTION_SPEEDUP, scaled_velocity(140 * SCAN_SPEED_SCALE),
+                   scaled_accel(175 * SCAN_SPEED_SCALE)),
     # ㉒ final park after the last pumpkin (Pinky already left): its planned
     # time (~5 s) on the driver's default profile, not the fast phases.
-    "park": (1.0, 30, 10),
+    "park": (1.0, scaled_velocity(30), scaled_accel(10)),
+    # From v2.SLOW_LOAD_FROM_PUMPKIN on, the full bin bounces fast drops out:
+    # only the descent hover -> drop at ~half the speed (the carry stays
+    # "held"). Still bouncing -> lower further.
+    "held_slow": (3.0, scaled_velocity(100), scaled_accel(20)),
+    # The held pumpkin's last move, hover -> drop, at half speed, both sides
+    # since 2026-11-07 (velocity x0.5, acceleration x0.25 = the same
+    # trapezoid in 2x time). The name stays from when it was plus side only.
+    "held_plus_drop": (MOTION_SPEEDUP, scaled_velocity(132), scaled_accel(40)),  # was 265 // 2, 160 // 4
+    # The last cleanup (FINAL_PARK_LOAD; 2026-11-10, user: "transit" was too
+    # fast, 179 deg in 0.54 s): 95 deg/s, 570 deg/s^2 -> ~2 s for 179 deg.
+    "final_park": (MOTION_SPEEDUP, scaled_velocity(40), scaled_accel(20)),
 }
 # Scan moves are joint1-led trapezoids; only joint1 moves between views, so
 # its profile is raised past the phase's for each move (move_to_scan_view)
@@ -100,17 +190,22 @@ MOTION_LOADS = {
 # 0.70 s; the 200 / 40 phase: 0.39 / 0.78 s). 250 ~ the XL430's unloaded
 # 57 rpm at 12 V (Velocity Limit 265). Scan settle timeouts -> lower the
 # acceleration (50); trip -> MOTION_VELOCITY / MOTION_ACCEL.
-SCAN_JOINT1_VELOCITY = 250
+SCAN_JOINT1_VELOCITY = scaled_velocity(140 * SCAN_SPEED_SCALE)  # was REAL_SPEED_VELOCITY
 # 70 ran 0.30 s steps but rang joints 2-4: settles 0.65-1.0 s (two timeouts).
-SCAN_JOINT1_ACCEL = 50
+# 2026-11-07: 100 anyway (user's call); watch the [스캔 안정] lines, back to
+# 50 if the settles grow.
+SCAN_JOINT1_ACCEL = scaled_accel(100 * PHASE_ACCEL_SCALE * SCAN_SPEED_SCALE)
 # Frames per scan view (scan's 5 / 3 / 4): a pumpkin counts at a view when
-# SCAN_MIN_VIEW_HITS of SCAN_FRAMES agree (still a majority; the views and
+# SCAN_MIN_VIEW_HITS of SCAN_FRAMES agree (1 = any single frame; the views and
 # the cross-view merge still filter it), after SCAN_FLUSH_FRAMES stale ones
 # (the capture buffer is 1 frame). ~0.15-0.2 s less per view. More false or
 # missed pumpkins -> 5 / 3 / 4 again.
-SCAN_FRAMES = 3
-SCAN_MIN_VIEW_HITS = 2
-SCAN_FLUSH_FRAMES = 2
+SCAN_FRAMES = 5  # 2026-11-09: 3 -> 5 (user)
+SCAN_MIN_VIEW_HITS = 1  # 2026-11-10: 3 -> 2 -> 1 (user: any one frame counts)
+SCAN_FLUSH_FRAMES = 1  # 2026-11-10: 2 -> 1 (user; the capture buffer is 1 frame)
+# -60 deg sees the pumpkins near Pinky's side, often in that view only: 5
+# frames there (still SCAN_MIN_VIEW_HITS of them), ~0.2 s more.
+SCAN_FRAMES_BY_VIEW = {-60: 7, 70: 7}  # 2026-11-10: -60 and +70 at 7 (user)
 SCAN_TRAPEZOID_SPEED_DPS = (
     SCAN_PROFILE_HEADROOM * SCAN_JOINT1_VELOCITY * PROFILE_VELOCITY_UNIT_DPS)
 SCAN_CROSSING_SPEED_DPS = SCAN_TRAPEZOID_SPEED_DPS
@@ -126,6 +221,11 @@ LAST_PUMPKIN_FOLD_MIN_DURATION_SEC = 1.5
 LAST_PUMPKIN_CENTER_RETURN_DURATION_SEC = 1.7
 LAST_PUMPKIN_CENTER_SETTLE_SEC = 0.5
 PARK_MIN_DURATION_SEC = 1.5
+# The final park after the last pumpkin runs as a trapezoid on this load
+# (2026-11-09; was the slow "park" load, ~8 s from the defect bin). None =
+# the slow park again. Too violent at PARK -> "empty" (lower accel).
+FINAL_PARK_LOAD = "final_park"  # was "transit" (2026-11-10: too fast)
+FINAL_PARK_GRIPPER_SEC = 0.3  # its gripper close, during the fold (was 2.0 s)
 LAST_PUMPKIN_CLEANUP_SPEEDUP = 3.0
 DIRECT_LAST_FOLD_TO_PARK = True
 DIRECT_LAST_HOVER_TO_PARK = True
@@ -146,6 +246,12 @@ BIN_WAYPOINT_SETTLE_SEC = 0.3
 # bin; the arm's last fraction of a degree does not matter). Was the 0.3 s
 # waypoint settle, which the faster held moves tended to use up.
 BIN_DROP_SETTLE_SEC = 0.0
+# v2.SLOW_LOAD_FROM_PUMPKIN on: release this much lower (v5 makes
+# v2._BIN_SLOW_DROP_JOINTS; still above the taught drop pose), settle there,
+# open fully, let the pumpkin land, only then rise (no rise-while-open).
+SLOW_LOAD_DROP_LOWER_M = 0.020
+SLOW_LOAD_DROP_SETTLE_SEC = 0.0  # the slow descent itself matters most
+SLOW_LOAD_RELEASE_WAIT_SEC = 0.2
 # Release opening from the base 3.0 s: 3.0 s / 12.0 = 0.25 s (was 0.75 s).
 # The gripper servo's profile (30 / 10: 41 deg/s, 215 deg/s^2) could not
 # follow even 0.75 s, so it is off (0 = no limit) for the release only and
@@ -184,9 +290,18 @@ ENABLE_SKIP_HIGH_APPROACH = True
 # descent from +80 mm stays 1x), the first one like the rest.
 SPLIT_HOVER_TRAVEL_FROM_DESCENT = True
 # Height of that stop (and of the grasp-miss rise) above the grasp: the
-# descent starts here. Was 80 mm, then 50 mm; pumpkins are 20 mm tall. Above
-# the 40 mm lift via (LIFT_TO_FOLD_VIA_CLEARANCE_M).
-APPROACH_HEIGHT_M = 0.060
+# descent starts here. Was 80 mm, then 50 mm, 60 mm; 2026-11-07: 120 mm, a
+# safe travel height (the move there swept low over the other pumpkins),
+# then straight down: fast to +30 mm (FAST_DESCENT_*), slow the last 30 mm.
+# Out of reach at 120 mm (r > ~0.24 m): APPROACH_FALLBACK_HEIGHT_M.
+# Above the 40 mm lift via (LIFT_TO_FOLD_VIA_CLEARANCE_M).
+APPROACH_HEIGHT_M = 0.120
+APPROACH_FALLBACK_HEIGHT_M = 0.060
+# The 120 -> 30 mm step turns a joint up to ~57 deg (sum ~113): the descent
+# IK-continuity guard (base, 25 / 65 for 30 mm steps) is widened to this.
+# An elbow flip still changes joints by > 100 deg.
+DESCENT_GUARD_SINGLE_DEG = 60.0
+DESCENT_GUARD_TOTAL_DEG = 120.0
 # The moves to the next pumpkin (the joint1 rotation, +80 mm above it) and
 # the open-gripper rise back to bin hover are trapezoids at the load phase's
 # servo profile, not quintics (which peak at 1.875x their average): the same
@@ -217,10 +332,55 @@ MAP_AWARE_FOLD_SKIP = True
 # minus side (joint1 < 0): on the plus side the unfolded arm swings into
 # Pinky, so it rotates folded first, as before.
 MINUS_SIDE_SHORTCUTS_ONLY = True
+# 2026-11-08: the minus side grasps the plus side's way too (user's call,
+# steadier): rotate folded first, then +80 mm, and fold after the lift.
+# False = no shortcuts on either side (~0.5-1 s more per minus pumpkin);
+# True = the minus-side shortcuts above again.
+MINUS_SIDE_SHORTCUTS = False
+# Plus-side pumpkin carried back to the bin hit Pinky: its fold and the bin
+# hover it swings to are passed this much higher (IK; see raised_pose), then
+# it goes down to the usual hover / drop. 0 = off. Still hits -> raise it.
+# 15 mm still hit Pinky's top (2026-11-07) -> 30 mm -> 45 mm.
+PLUS_SIDE_HELD_RAISE_M = 0.045
+# Plus side, between the raised fold and the raised bin hover: a via pose at
+# the middle joint1, the smaller of their reaches, this much above the higher
+# of the two (2026-11-07, still hitting Pinky). 0 = off. A taught one
+# (tools.pumpkin_new_bin_pose_teach --plus-mid) replaces it while its file
+# exists.
+PLUS_SIDE_MID_RAISE_M = 0.020
+# Plus side: hold still this long at the bin hover before going down to the
+# drop (the slow load's descent too), so the swing settles. 0 = off.
+PLUS_SIDE_HOVER_PAUSE_SEC = 0.15  # 2026-11-08: 0.5 -> 0.2 -> 0.3 -> 0.15
+MINUS_SIDE_HOVER_PAUSE_SEC = 0.15  # minus-side pumpkins (0.3 -> 0.2 -> 0.3 -> 0.15)
+PLUS_MID_POSE_PATH = Path(__file__).with_name("pumpkin_plus_mid_pose.json")
+# A raised pose whose IK moves a joint more than this is not used (elbow
+# flip / unreachable): the usual pose then.
+RAISE_MAX_JOINT_CHANGE_DEG = 20.0
+# Plus-side pumpkins (joint1 > 0 at the grasp) are loaded this far off the
+# taught bin poses (hover, drop, slow drop, all moved the same; arm frame
+# m: -y = to the arm's right looking out along +x). (0, 0, 0) = off.
+# 2026-11-07: 1 cm -> 3 cm -> back 2 cm left = 1 cm (the drop poses may need
+# the wrist flatter, RAISE_PITCH_OFFSETS_DEG, within RAISE_MAX_JOINT_CHANGE_DEG).
+PLUS_SIDE_BIN_SHIFT_M = (0.0, -0.010, 0.0)
 PUMPKIN_RADIUS_M = 0.0175
 PUMPKIN_HEIGHT_M = 0.020
 FIELD_CLEARANCE_M = 0.020   # added both sideways and above
 PATH_CHECK_SAMPLES = 40
+# Empty-arm travel to +60 mm vs the pumpkins still on the field (2026-11-07,
+# it brushed the ones on its way). Blocked: the tool comes within
+# PATH_OBSTACLE_REACH_M (xy) of one while lower than
+# PATH_OBSTACLE_TOP_ABOVE_GRASP_M above the grasp height (pumpkin + stem +
+# open fingers; the 20 mm PUMPKIN_HEIGHT_M above is too small for this).
+# The last stretch straight above the target (PATH_TARGET_ZONE_M) is not
+# checked. Then it goes via the first of SAFE_TRANSFER_RAISES_M higher above
+# the target whose path is clear, and down from there. Tune on the field.
+PATH_OBSTACLE_REACH_M = 0.060
+PATH_OBSTACLE_TOP_ABOVE_GRASP_M = 0.070
+PATH_TARGET_ZONE_M = 0.020
+SAFE_TRANSFER_RAISES_M = (0.040, 0.080)
+# Order (after the first pumpkin): next the first one whose direct path from
+# the bin hover is clear of the others (approach_path_blocker); none -> as is.
+ENABLE_CLEAR_PATH_ORDER = True
 ENABLE_CONTINUOUS_APPROACH_TO_GRASP = False
 ENABLE_DIRECT_LIFT_TO_ESCAPE = True
 # Rotate to the bin and unfold to bin hover in one move (no stop between).
@@ -243,7 +403,9 @@ ARM_SETTLE_VELOCITY_TOLERANCE_DPS = 0.5
 SCAN_SETTLE_SAMPLE_PERIOD_SEC = 0.03
 SCAN_SETTLE_VELOCITY_BASELINE_SEC = 0.15
 SCAN_SETTLE_STABLE_WINDOW_SEC = 0.10
-SCAN_SETTLE_VELOCITY_TOLERANCE_DPS = 1.0
+# 2026-11-10: 1.0 -> 2.5 (user): the settle mostly waited on joint1 at
+# ~1.1 deg/s. 2.5 deg/s = 0.08 deg per 30 fps frame (~0.3 mm at 0.2 m).
+SCAN_SETTLE_VELOCITY_TOLERANCE_DPS = 2.5
 # Joints 2-4 (and the wrist) may still ring this fast at a view: 3 deg/s is
 # 0.1 deg per 30 fps frame, nothing in the image; joint1 (the scan geometry)
 # keeps 1 deg/s.
@@ -315,7 +477,10 @@ def should_use_continuous_approach_to_grasp() -> bool:
 
 
 def shortcut_allowed(joints) -> bool:
-    """MINUS_SIDE_SHORTCUTS_ONLY: a shortcut only for a minus-side pumpkin."""
+    """MINUS_SIDE_SHORTCUTS_ONLY: a shortcut only for a minus-side pumpkin;
+    MINUS_SIDE_SHORTCUTS False: none on either side (plus-side way)."""
+    if not MINUS_SIDE_SHORTCUTS:
+        return False
     return not MINUS_SIDE_SHORTCUTS_ONLY or float(joints[0]) < 0.0
 
 
@@ -332,16 +497,28 @@ def should_use_direct_lift_to_escape() -> bool:
     return bool(ENABLE_DIRECT_LIFT_TO_ESCAPE)
 
 
-def field_obstacles() -> list[tuple[float, float]]:
-    """XY of the pumpkins still on the field: the scan's, minus the one in
-    hand and those in the bin (and anything within DUPLICATE_DISTANCE_M of
-    them: a re-scan finds the same pumpkin as a new cluster)."""
+# Same pumpkin (a re-scan's new cluster of one in hand / in the bin) when
+# closer than this. Not scan.DUPLICATE_DISTANCE_M (50 mm): touching pumpkins
+# sit ~45-50 mm apart, and at 50 mm the target's own neighbours vanished from
+# the grasp-roll and path checks (3 touching pumpkins, 2026-11-09).
+FIELD_SAME_PUMPKIN_M = 0.030
+
+
+def field_obstacle_clusters() -> list:
+    """The pumpkins still on the field: the scan's, minus the one in hand
+    and those in the bin (and anything within FIELD_SAME_PUMPKIN_M of them:
+    a re-scan finds the same pumpkin as a new cluster)."""
     gone = [c for c in [v2._current_target, *v2._harvested] if c is not None]
     return [
-        (c.x, c.y) for c in v2._field_clusters
-        if not any(math.hypot(c.x - g.x, c.y - g.y) <= scan.DUPLICATE_DISTANCE_M
+        c for c in v2._field_clusters
+        if not any(math.hypot(c.x - g.x, c.y - g.y) <= FIELD_SAME_PUMPKIN_M
                    for g in gone)
     ]
+
+
+def field_obstacles() -> list[tuple[float, float]]:
+    """XY of field_obstacle_clusters()."""
+    return [(c.x, c.y) for c in field_obstacle_clusters()]
 
 
 def held_path_is_clear(arm, grasp, start, end) -> bool:
@@ -370,12 +547,167 @@ def held_path_is_clear(arm, grasp, start, end) -> bool:
     return True
 
 
+def shifted_pose(arm, joints, dxyz_m, *, keep_joint1: bool = False,
+                 pitch_offsets_deg=(0.0,)):
+    """`joints` with the tool moved by dxyz_m, same wrist roll and pitch (or
+    the first of pitch_offsets_deg that works); None when there is no
+    kinematics or no close IK solution."""
+    kin = getattr(arm, "kin", None)
+    if kin is None:
+        return None
+    q0 = np.asarray(joints, dtype=float)
+    xyz = np.asarray(kin.forward(q0), dtype=float)[:3] + np.asarray(dxyz_m, dtype=float)
+    problem = ""
+    for offset in pitch_offsets_deg:
+        try:
+            q = np.asarray(kin.inverse(
+                tuple(xyz), q0, pitch=kin.tool_pitch(q0) + math.radians(offset),
+                roll=float(q0[4])), dtype=float)
+        except ValueError as error:
+            problem = f"IK 실패: {error}"
+            continue
+        q[4] = q0[4]
+        if keep_joint1:
+            q[0] = q0[0]
+        change = float(np.max(np.abs(np.degrees(q - q0))))
+        if change > RAISE_MAX_JOINT_CHANGE_DEG:
+            problem = f"관절 변화 {change:.1f}도"
+            continue
+        return q
+    print(f"[자세 이동] {problem}, 기존 자세 사용")
+    return None
+
+
+# Near the arm's reach (the bin poses) the same pitch rises only ~20 mm or
+# needs > RAISE_MAX_JOINT_CHANGE_DEG for the plus-side bin shift: then the
+# tool tilts up to 30 deg flatter (it still carries the pumpkin).
+RAISE_PITCH_OFFSETS_DEG = (0.0, -5.0, -10.0, -15.0, -20.0, -25.0, -30.0)
+
+
+def raised_pose(arm, joints, dz_m: float):
+    """`joints` with the tool dz_m higher (same joint1 and roll; the same
+    pitch if it reaches, else the least flatter one in RAISE_PITCH_OFFSETS_DEG)."""
+    return shifted_pose(arm, joints, (0.0, 0.0, dz_m), keep_joint1=True,
+                        pitch_offsets_deg=RAISE_PITCH_OFFSETS_DEG)
+
+
+# Bin poses as loaded (v5: reset_bin_side_poses) and their plus-side shift.
+_bin_base_poses = None
+_bin_plus_poses = None
+
+
+def reset_bin_side_poses() -> None:
+    global _bin_base_poses, _bin_plus_poses
+    _bin_base_poses = (v2._BIN_HOVER_JOINTS, v2._BIN_DROP_JOINTS,
+                       v2._BIN_SLOW_DROP_JOINTS)
+    _bin_plus_poses = None
+
+
+def select_bin_side(arm, plus: bool) -> None:
+    """At the grasp: this pumpkin's bin poses (PLUS_SIDE_BIN_SHIFT_M)."""
+    global _bin_plus_poses
+    if _bin_base_poses is None:
+        return
+    poses = _bin_base_poses
+    if plus and any(PLUS_SIDE_BIN_SHIFT_M):
+        if _bin_plus_poses is None:
+            shifted = tuple(None if q is None else shifted_pose(
+                arm, q, PLUS_SIDE_BIN_SHIFT_M, pitch_offsets_deg=RAISE_PITCH_OFFSETS_DEG)
+                            for q in _bin_base_poses)
+            ok = all(s is not None for s, q in zip(shifted, _bin_base_poses) if q is not None)
+            _bin_plus_poses = shifted if ok else _bin_base_poses
+            dx, dy, dz = (np.asarray(PLUS_SIDE_BIN_SHIFT_M) * 1000).tolist()
+            print(f"[플러스 적재 위치] 적재함 자세 이동 ({dx:+.0f}, {dy:+.0f}, {dz:+.0f}) mm"
+                  if ok else "[플러스 적재 위치] IK 실패: 기존 적재 위치 사용")
+        poses = _bin_plus_poses
+    v2._BIN_HOVER_JOINTS, v2._BIN_DROP_JOINTS, v2._BIN_SLOW_DROP_JOINTS = poses
+
+
+def held_return_poses(arm, prealign):
+    """(fold, raised bin hover or None) for carrying the held pumpkin back:
+    plus side (joint1 > 0) both PLUS_SIDE_HELD_RAISE_M higher."""
+    if (PLUS_SIDE_HELD_RAISE_M <= 0.0 or float(prealign[0]) <= 0.0
+            or v2._BIN_HOVER_JOINTS is None):
+        return np.asarray(prealign, dtype=float), None
+    fold = raised_pose(arm, prealign, PLUS_SIDE_HELD_RAISE_M)
+    hover = raised_pose(arm, v2._BIN_HOVER_JOINTS, PLUS_SIDE_HELD_RAISE_M)
+    if fold is None or hover is None:
+        return np.asarray(prealign, dtype=float), None
+    print(f"[플러스 운반 높임] 접힘·적재함 상공을 "
+          f"{PLUS_SIDE_HELD_RAISE_M * 1000:.0f}mm 높여 지나갑니다.")
+    return fold, hover
+
+
+def plus_side_mid_pose(arm, fold, hover):
+    """The taught PLUS_MID_POSE_PATH pose, else the PLUS_SIDE_MID_RAISE_M via
+    pose between `fold` and `hover` (see there); None when off, no
+    kinematics or no IK."""
+    if PLUS_MID_POSE_PATH.is_file():
+        taught = json.loads(PLUS_MID_POSE_PATH.read_text(encoding="utf-8"))
+        return v2.checked_vector(taught.get("joints_rad"), 5, "joints_rad")
+    kin = getattr(arm, "kin", None)
+    if PLUS_SIDE_MID_RAISE_M <= 0.0 or kin is None:
+        return None
+    fold, hover = np.asarray(fold, dtype=float), np.asarray(hover, dtype=float)
+    a, b = (np.asarray(kin.forward(q), dtype=float)[:3] for q in (fold, hover))
+    angle = 0.5 * (fold[0] + hover[0])
+    reach = min(math.hypot(a[0], a[1]), math.hypot(b[0], b[1]))
+    xyz = (reach * math.cos(angle), reach * math.sin(angle),
+           max(a[2], b[2]) + PLUS_SIDE_MID_RAISE_M)
+    seed = 0.5 * (fold + hover)
+    for offset in RAISE_PITCH_OFFSETS_DEG:
+        try:
+            q = np.asarray(kin.inverse(
+                xyz, seed, pitch=kin.tool_pitch(fold) + math.radians(offset),
+                roll=float(seed[4])), dtype=float)
+        except ValueError:
+            continue
+        q[4] = seed[4]
+        return q
+    print("[플러스 중간 자세] IK 실패: 중간 자세 없이 갑니다.")
+    return None
+
+
+def cross_at_scan_height(arm, cluster) -> None:
+    """Empty arm at the bin hover (v4's direct next move) heading for a
+    pumpkin on the other side of joint1 = 0 (in front, over Pinky): first
+    fold to the scan pose height where it is, so it crosses folded (the
+    next approach plans from the fold: rotate folded, then +120 mm). Same
+    side: the direct move as before. (2026-11-07; the carry to the bin is
+    not affected.)"""
+    global _direct_hover_pending
+    if not _direct_hover_pending or v2._BIN_FOLDED_JOINTS is None:
+        return
+    start = np.asarray(arm.joints(), dtype=float)
+    azimuth = math.atan2(float(cluster.y), float(cluster.x))
+    if float(start[0]) * azimuth >= 0.0:
+        return
+    fold = np.asarray(v2._BIN_FOLDED_JOINTS, dtype=float).copy()
+    fold[0] = start[0]
+    move_on_profile(arm, fold, v2.duration_for_target_joint_speed(
+        start, fold, min_duration=0.3), "스캔 높이로 접기 (반대편 이동)")
+    _direct_hover_pending = False
+
+
+def slow_down_if_slipped(arm) -> bool:
+    """The slip watch marked a slip: the carry's next moves on "held_slow"
+    (2026-11-09 slip reflex). True = slowed."""
+    if not scan.grip_slipped():
+        return False
+    if getattr(arm, "load", None) != "held_slow":
+        print("[미끄러짐 대응] 남은 운반을 저속(held_slow)으로 바꿉니다.")
+        v2.set_motion_load(arm, "held_slow")
+    return True
+
+
 def trapezoid_held_transport(arm, prealign, joints_stages) -> bool:
     """ENABLE_TRAPEZOID_HELD_TRANSPORT: grasp to the bin drop pose; False =
-    flag off or the first pumpkin's /harvest wait (it stops at hover)."""
-    if (not ENABLE_TRAPEZOID_HELD_TRANSPORT or wait_at_hover_before_first_drop
+    flag off. The first pumpkin (/harvest wait) takes the same path but stops
+    at hover (v2._held_at_bin_hover); the deposit descends after the wait."""
+    if (not ENABLE_TRAPEZOID_HELD_TRANSPORT
             or v2._BIN_HOVER_JOINTS is None or v2._BIN_DROP_JOINTS is None):
         return False
+    stop_at_hover = v2._slow_load or wait_at_hover_before_first_drop is not None
     grasp = np.asarray(arm.joints(), dtype=float)
     plus30, plus80 = (np.asarray(joints_stages[i], dtype=float) for i in (1, 0))
     via40 = plus30 + v2.lift_via_ratio() * (plus80 - plus30)
@@ -384,20 +716,51 @@ def trapezoid_held_transport(arm, prealign, joints_stages) -> bool:
         MAP_AWARE_FOLD_SKIP
         and shortcut_allowed(grasp)
         and held_path_is_clear(arm, grasp, via40, v2._BIN_HOVER_JOINTS))
+    fold, hover_up = held_return_poses(arm, prealign)
     if not skip_fold:
-        path.append(("수확 방향 접힘", np.asarray(prealign, dtype=float)))
-    path += [("적재함 상공", v2._BIN_HOVER_JOINTS), ("적재함 놓기", v2._BIN_DROP_JOINTS)]
+        path.append(("수확 방향 접힘", fold))
+    if hover_up is not None:
+        mid = plus_side_mid_pose(arm, fold, hover_up)
+        if mid is not None:
+            path.append(("플러스 중간 자세", mid))
+        path.append(("적재함 상공 (높임)", hover_up))
+    if stop_at_hover:  # slow / first pumpkin: the deposit descends from hover
+        path.append(("적재함 상공", v2._BIN_HOVER_JOINTS))
+    else:  # a raised hover goes straight down to the drop pose
+        if hover_up is None:
+            path.append(("적재함 상공", v2._BIN_HOVER_JOINTS))
+        path.append(("적재함 놓기", v2._BIN_DROP_JOINTS))
+    plus = float(prealign[0]) > 0.0
+    pause = PLUS_SIDE_HOVER_PAUSE_SEC if plus else MINUS_SIDE_HOVER_PAUSE_SEC
+    carry_load = getattr(arm, "load", None)
     for label, target in path:
+        if label == "+40mm 리프트":
+            v2.set_motion_load(arm, "lift")  # fast straight up
+        elif slow_down_if_slipped(arm):
+            pass  # the rest of the carry on held_slow
+        elif carry_load is not None and getattr(arm, "load", None) == "lift":
+            v2.set_motion_load(arm, carry_load)  # back to held / held_plus
+        if label == "적재함 놓기":
+            if pause > 0.0:
+                time.sleep(pause)  # settle at hover first
+            if not scan.grip_slipped():
+                v2.set_motion_load(arm, "held_plus_drop")  # half speed, both sides
         move_on_profile(arm, target, v2.duration_for_target_joint_speed(
             np.asarray(arm.joints(), dtype=float), target, min_duration=0.3),
             label)
+        if label == "+40mm 리프트":
+            scan.check_grip_after_lift(arm)  # slipping out: GraspLost
+    if v2._slow_load and pause > 0.0:  # stops at hover; slow descent follows
+        time.sleep(pause)
+    v2._held_at_bin_hover = stop_at_hover
     return True
 
 
 def hover_to_drop_blend_duration(hover, drop):
     """The deposit's own hover -> drop time, or None to stop at hover
     (flag off, or the first pumpkin's /harvest wait is still pending)."""
-    if not ENABLE_CONTINUOUS_HELD_TRANSPORT or wait_at_hover_before_first_drop:
+    if (not ENABLE_CONTINUOUS_HELD_TRANSPORT or wait_at_hover_before_first_drop
+            or v2._slow_load):
         return None
     return v2.duration_for_target_joint_speed(
         hover, drop, min_duration=BIN_DESCENT_MIN_DURATION_SEC)
@@ -582,6 +945,7 @@ def prepare_optimized_harvest_targets(
     )
     if ENABLE_HARVEST_FROM_LAST_SCAN_VIEW and distance_order:
         distance_order = first_nearest_in_joint1(arm, distance_order)
+    distance_order = order_clear_paths(arm, calibration, distance_order)
     if not ENABLE_PRECOMPUTED_HARVEST_PLANS:
         return distance_order
 
@@ -620,12 +984,34 @@ def prepare_optimized_harvest_targets(
     return [plan.cluster for plan in ordered]
 
 
+# First pumpkin (2026-11-07): the rightmost one in this scan view's image
+# (image right = smaller azimuth: 84 / 66 / 46 deg at u 150 / 320 / 490 for
+# +70). None, or nothing seen there: the one nearest the arm's joint1.
+FIRST_TARGET_VIEW_DEG = 70
+
+
 def first_nearest_in_joint1(arm, clusters):
-    """Move the pumpkin whose azimuth is closest to the arm's joint1 first.
+    """Move the first pumpkin to the front: the rightmost seen in the
+    FIRST_TARGET_VIEW_DEG view (smallest azimuth of its detection there),
+    else the one whose azimuth is closest to the arm's joint1.
 
     atan2(y, x) tracks the IK joint1 within a few degrees, enough to pick
     the target that needs the least rotation from the last scan view.
     """
+    if FIRST_TARGET_VIEW_DEG is not None:
+        seen = [
+            (min(math.atan2(d.xy[1], d.xy[0]) for d in cluster.observations
+                 if round(d.commanded_offset_deg) == FIRST_TARGET_VIEW_DEG),
+             index)
+            for index, cluster in enumerate(clusters)
+            if any(round(d.commanded_offset_deg) == FIRST_TARGET_VIEW_DEG
+                   for d in cluster.observations)
+        ]
+        if seen:
+            first = clusters[min(seen)[1]]
+            print(f"[첫 호박] {FIRST_TARGET_VIEW_DEG:+d}도 화면에서 가장 오른쪽: "
+                  f"XY=({first.x:+.3f}, {first.y:+.3f})")
+            return [first] + [cluster for cluster in clusters if cluster is not first]
     joint1 = float(np.asarray(arm.joints(), dtype=float)[0])
 
     def rotation(cluster):
@@ -735,7 +1121,7 @@ def post_scan_return_rotation_duration(delta_deg: float) -> float:
 
 
 def is_scan_crossing(commanded_deg, delta_deg) -> bool:
-    """The move into the first positive view from a negative one (-70 -> +70)."""
+    """The move into the first positive view from a negative one (-60 -> +70)."""
     if commanded_deg is None or delta_deg is None:
         return False
     return commanded_deg > 0.0 > commanded_deg - delta_deg
@@ -827,9 +1213,172 @@ def move_on_profile(arm, target, duration: float, label: str) -> None:
         max_speed_dps=speed_dps, max_accel_dps2=accel_dps2)
 
 
+def approach_path_blocker(arm, start, target, obstacles):
+    """(x, y) of the first obstacle the joint-space line start -> target (the
+    +60 mm pose) passes too close/low over, or None (see PATH_OBSTACLE_*)."""
+    kin = getattr(arm, "kin", None)
+    if kin is None or not obstacles:
+        return None
+    start, target = np.asarray(start, dtype=float), np.asarray(target, dtype=float)
+    end = np.asarray(kin.forward(target), dtype=float)[:3]
+    top = float(end[2]) - APPROACH_HEIGHT_M + PATH_OBSTACLE_TOP_ABOVE_GRASP_M
+    for s in np.linspace(0.0, 1.0, PATH_CHECK_SAMPLES):
+        x, y, z = np.asarray(kin.forward(start + s * (target - start)))[:3]
+        if z >= top or math.hypot(x - end[0], y - end[1]) <= PATH_TARGET_ZONE_M:
+            continue
+        for ox, oy in obstacles:
+            if math.hypot(x - ox, y - oy) < PATH_OBSTACLE_REACH_M:
+                return ox, oy
+    return None
+
+
+def approach_path_closest(arm, start, target, obstacles):
+    """(ox, oy, xy distance, tool height above the grasp there) for the
+    obstacle the path start -> target passes nearest (outside the target
+    zone), or None: the numbers to tune PATH_OBSTACLE_* with."""
+    kin = getattr(arm, "kin", None)
+    if kin is None or not obstacles:
+        return None
+    start, target = np.asarray(start, dtype=float), np.asarray(target, dtype=float)
+    end = np.asarray(kin.forward(target), dtype=float)[:3]
+    grasp_z = float(end[2]) - APPROACH_HEIGHT_M
+    best = None
+    for s in np.linspace(0.0, 1.0, PATH_CHECK_SAMPLES):
+        x, y, z = np.asarray(kin.forward(start + s * (target - start)))[:3]
+        if math.hypot(x - end[0], y - end[1]) <= PATH_TARGET_ZONE_M:
+            continue
+        for ox, oy in obstacles:
+            d = math.hypot(x - ox, y - oy)
+            if best is None or d < best[2]:
+                best = (ox, oy, d, float(z) - grasp_z)
+    return best
+
+
 def move_to_high_approach(arm, target, duration: float) -> None:
-    """+80 mm above the pumpkin (HIGH_APPROACH_TRAPEZOID)."""
+    """+60 mm above the pumpkin (HIGH_APPROACH_TRAPEZOID); if the direct move
+    passes over another pumpkin, via a higher point above the target."""
+    obstacles = field_obstacles()
+    if not obstacles or getattr(arm, "kin", None) is None:
+        move_on_profile(arm, target, duration, "상공 이동")
+        return
+    start = np.asarray(arm.joints(), dtype=float)
+    near = approach_path_closest(arm, start, target, obstacles)
+    if near is not None:
+        print(f"[경로 여유] 가장 가까이 지나는 호박 ({near[0]:+.3f}, {near[1]:+.3f}): "
+              f"수평 {near[2] * 1000:.0f}mm, 집기 높이 위 {near[3] * 1000:.0f}mm "
+              f"(우회 기준: 수평 < {PATH_OBSTACLE_REACH_M * 1000:.0f} 이고 "
+              f"높이 < {PATH_OBSTACLE_TOP_ABOVE_GRASP_M * 1000:.0f})")
+    hit = approach_path_blocker(arm, start, target, obstacles)
+    if hit is not None:
+        for dz in SAFE_TRANSFER_RAISES_M:
+            safe = raised_pose(arm, target, dz)
+            if safe is not None and approach_path_blocker(arm, start, safe, obstacles) is None:
+                print(f"[경로 우회] 호박 ({hit[0]:+.3f}, {hit[1]:+.3f}) 위를 피해 "
+                      f"목표 위 +{(APPROACH_HEIGHT_M + dz) * 1000:.0f}mm로 갔다가 내려갑니다.")
+                move_on_profile(arm, safe, duration, "상공 이동 (높게 우회)")
+                break
+        else:
+            print(f"[경로 우회] 호박 ({hit[0]:+.3f}, {hit[1]:+.3f}) 위를 피할 "
+                  "경유점이 없습니다: 그대로 갑니다.")
     move_on_profile(arm, target, duration, "상공 이동")
+
+
+def order_clear_paths(arm, calibration, ordered):
+    """ENABLE_CLEAR_PATH_ORDER: keep the first; then each time the first one
+    in `ordered` whose direct path from the bin hover misses the pumpkins
+    still on the field (else the next in order)."""
+    start = v2._BIN_HOVER_JOINTS
+    if (not ENABLE_CLEAR_PATH_ORDER or len(ordered) < 3 or start is None
+            or getattr(arm, "kin", None) is None):
+        return ordered
+    field = list(v2._field_clusters) or list(ordered)
+    done, remaining = [ordered[0]], list(ordered[1:])
+
+    def clear(cluster):
+        gone = done + [cluster]
+        obstacles = [
+            (c.x, c.y) for c in field
+            if not any(math.hypot(c.x - g.x, c.y - g.y) <= scan.DUPLICATE_DISTANCE_M
+                       for g in gone)]
+        try:
+            stages = v2.solve_harvest_approach(
+                arm, calibration, cluster, start, bypass_high_delta_guard=True)[5]
+        except (ValueError, RuntimeError):
+            return False
+        return approach_path_blocker(arm, start, stages[0], obstacles) is None
+
+    while remaining:
+        pick = next((c for c in remaining if clear(c)), remaining[0])
+        done.append(pick)
+        remaining.remove(pick)
+    if done != list(ordered):
+        print("[수확 순서] 경로에 다른 호박이 없는 순서로 바꿨습니다.")
+    return done
+
+
+def fast_descent_to_plus30(arm, joints_stages) -> None:
+    """Stop above the pumpkin -> +30 mm straight down on "descent_fast"."""
+    v2.set_motion_load(arm, "descent_fast")
+    target = np.asarray(joints_stages[1], dtype=float)
+    move_on_profile(arm, target, v2.duration_for_target_joint_speed(
+        np.asarray(arm.joints(), dtype=float), target, min_duration=0.2),
+        "빠른 하강 (+30mm)")
+
+
+# Start-up (2026-11-07): the gripper opens in INITIAL_GRIPPER_DURATION_SEC
+# (scan: 1.5 s, the arm then stood ~0.9 s at the first view waiting), and a
+# FOLDED arm goes to the first scan view on "descent_fast" (265 / 200 for
+# every joint): the 134 deg joint1 turn ~0.47 s (was ~0.59 s; ~0.37 s is
+# the XL430's top speed alone, so 0.4 s is out of reach).
+INITIAL_GRIPPER_DURATION_SEC = 0.4
+FAST_FIRST_VIEW_LOAD = "first_view"  # was "descent_fast" (2026-11-10: x1.3)
+
+
+def initialize_arm_fast(arm, camera_joints, first_view_joints=None) -> float:
+    """scan.initialize_arm_for_scan with the fast first move above; any
+    other start (not FOLDED / no first view) is the scan's own."""
+    if not (scan.DIRECT_READY_TO_FIRST_VIEW and scan.DIRECT_FOLDED_TO_FIRST_VIEW
+            and first_view_joints is not None and scan.starts_folded(arm)
+            and getattr(arm, "set_load", None) is not None):
+        return _scan_initialize(arm, camera_joints, first_view_joints)
+    arm.gripper(scan.omx_robot.GRIPPER_READY,
+                duration=scan.INITIAL_GRIPPER_DURATION_SEC, wait=False)
+    print("접힘 자세에서 첫 스캔 각도로 바로 이동합니다 (READY 생략, 빠르게).")
+    previous = arm.load
+    v2.set_motion_load(arm, FAST_FIRST_VIEW_LOAD)
+    try:
+        target = np.asarray(first_view_joints, dtype=float)
+        move_on_profile(arm, target, 0.3, "첫 스캔 각도")
+    finally:
+        v2.set_motion_load(arm, previous or "empty")
+    while arm.gripper_busy():
+        time.sleep(0.01)
+    return scan.checked_ready_gripper_value(arm)
+
+
+_scan_initialize = scan.initialize_arm_for_scan
+
+
+def plan_with_approach_fallback(arm, xyz_stages, current_joints, pitch_rad,
+                                roll_rad, *, bypass_high_delta_guard=False):
+    """multi.plan_fixed_pose_stages_from_folded_pose; when the stop above
+    the pumpkin is out of reach, again at APPROACH_FALLBACK_HEIGHT_M."""
+    try:
+        return _base_plan(arm, xyz_stages, current_joints, pitch_rad, roll_rad,
+                          bypass_high_delta_guard=bypass_high_delta_guard)
+    except (ValueError, RuntimeError) as error:
+        stages = [np.asarray(xyz, dtype=float).copy() for xyz in xyz_stages]
+        low = float(stages[-1][2]) + APPROACH_FALLBACK_HEIGHT_M
+        if float(stages[0][2]) <= low + 1e-6:
+            raise
+        stages[0][2] = low
+        print(f"[접근 높이] +{APPROACH_HEIGHT_M * 1000:.0f}mm 불가({error}); "
+              f"+{APPROACH_FALLBACK_HEIGHT_M * 1000:.0f}mm로 접근합니다.")
+        return _base_plan(arm, stages, current_joints, pitch_rad, roll_rad,
+                          bypass_high_delta_guard=bypass_high_delta_guard)
+
+
+_base_plan = scan.multi.plan_fixed_pose_stages_from_folded_pose
 
 
 def move_to_prealign(arm, target, duration: float) -> None:
@@ -898,6 +1447,7 @@ def configure_selective_speed() -> None:
     scan.SCAN_FRAME_COUNT = SCAN_FRAMES
     scan.MIN_VIEW_HITS = SCAN_MIN_VIEW_HITS
     scan.SCAN_FLUSH_FRAMES = SCAN_FLUSH_FRAMES
+    scan.SCAN_FRAMES_BY_VIEW = dict(SCAN_FRAMES_BY_VIEW)
     scan.base.CAMERA_MOVE_DURATION_SEC *= TRANSIT_DURATION_FACTOR
 
     # 80 mm high approach is a free-space transit motion.
@@ -945,8 +1495,24 @@ def configure_selective_speed() -> None:
     v2.rotate_to_hover_enabled = should_rotate_to_hover
     v2.skip_prealign_rotation_enabled = should_skip_prealign_rotation
     v2.held_transport_to_drop = trapezoid_held_transport
+    v2.held_return_poses = held_return_poses
+    v2.fast_descent_to_plus30 = fast_descent_to_plus30
+    scan.INITIAL_GRIPPER_DURATION_SEC = INITIAL_GRIPPER_DURATION_SEC
+    scan.initialize_arm_for_scan = initialize_arm_fast
+    scan.multi.plan_fixed_pose_stages_from_folded_pose = plan_with_approach_fallback
+    scan.base.MAX_LOWER_SINGLE_JOINT_CHANGE_DEG = max(
+        scan.base.MAX_LOWER_SINGLE_JOINT_CHANGE_DEG, DESCENT_GUARD_SINGLE_DEG)
+    scan.base.MAX_LOWER_TOTAL_JOINT_CHANGE_DEG = max(
+        scan.base.MAX_LOWER_TOTAL_JOINT_CHANGE_DEG, DESCENT_GUARD_TOTAL_DEG)
+    v2.before_next_approach = cross_at_scan_height
+    v2.select_bin_side = select_bin_side
     v2.hover_to_drop_blend_duration = hover_to_drop_blend_duration
     scan.HARVEST_FROM_LAST_SCAN_VIEW = ENABLE_HARVEST_FROM_LAST_SCAN_VIEW
+
+
+def after_last_target(_successes) -> None:
+    """Every target done, before the park (v5 targets_done): 8th sends its
+    pending defect_done here. Nothing in v4/v5."""
 
 
 def park_at_target_speed(arm) -> None:
@@ -969,9 +1535,22 @@ def park_at_target_speed(arm) -> None:
             current_duration=current_duration,
             minimum_duration=PARK_MIN_DURATION_SEC,
         )
-    v2.set_motion_load(arm, "park")
+    final = _direct_last_park_pending or _last_pumpkin_cleanup_completed
     try:
-        arm.park(duration=duration)
+        if final and FINAL_PARK_LOAD is not None:
+            # After the last pumpkin: omx_f park()'s order, the fold as a
+            # trapezoid on FINAL_PARK_LOAD (was quintic ~8 s on "park").
+            # The gripper closes during the fold (was 2.0 s before it), fast
+            # with its profile off; the context waits for it at the end.
+            v2.set_motion_load(arm, FINAL_PARK_LOAD)
+            with v2.gripper_profile_off(arm):
+                arm.gripper(scan.omx_robot.GRIPPER_PARK,
+                            duration=FINAL_PARK_GRIPPER_SEC,
+                            stall_guard=False, wait=False)
+                move_on_profile(arm, scan.omx_robot.FOLDED, duration, "마지막 PARK")
+        else:
+            v2.set_motion_load(arm, "park")
+            arm.park(duration=duration)
     finally:
         _last_pumpkin_cleanup_completed = False
         _direct_last_park_pending = False
@@ -1054,30 +1633,51 @@ def deposit_open_then_rise(
                 "호박을 든 자세 그대로 토크를 유지합니다.")
         print("[Pinky 도착] /harvest 수신. 바로 적재합니다.")
 
-    if not already_at_drop:
-        print("[적재] 새로 저장한 놓기 자세로 하강합니다.")
+    slow = v2._slow_load and not already_at_drop
+    drop = v2._BIN_DROP_JOINTS
+    if slow:
+        drop = (v2._BIN_DROP_JOINTS if v2._BIN_SLOW_DROP_JOINTS is None
+                else v2._BIN_SLOW_DROP_JOINTS)
+        v2.validate_bin_limits(arm, ("적재함 저속 놓기", drop))
+        v2.set_motion_load(arm, "held_slow")
+    if not already_at_drop and gate is not None and not slow \
+            and ENABLE_TRAPEZOID_HELD_TRANSPORT:
+        # First pumpkin, after the /harvest wait: the same hover -> drop as
+        # the rest (trapezoid_held_transport's 적재함 놓기).
+        pause = (PLUS_SIDE_HOVER_PAUSE_SEC if float(drop[0]) > 0.0
+                 else MINUS_SIDE_HOVER_PAUSE_SEC)
+        if pause > 0.0:
+            time.sleep(pause)
+        v2.set_motion_load(arm, "held_plus_drop")
+        move_on_profile(arm, drop, v2.duration_for_target_joint_speed(
+            np.asarray(arm.joints(), dtype=float), drop, min_duration=0.3),
+            "적재함 놓기")
+    elif not already_at_drop:
+        print("[적재] 새로 저장한 놓기 자세로 하강합니다."
+              + (f" (저속, {SLOW_LOAD_DROP_LOWER_M * 1000:.0f}mm 낮게)" if slow else ""))
         arm.move_joints(
-            v2._BIN_DROP_JOINTS,
+            drop,
             duration=v2.duration_for_target_joint_speed(
                 v2._BIN_HOVER_JOINTS,
-                v2._BIN_DROP_JOINTS,
+                drop,
                 min_duration=BIN_DESCENT_MIN_DURATION_SEC,
             ),
         )
-    if BIN_DROP_SETTLE_SEC > 0.0:
-        settle_after_arm_move(arm, v2._BIN_DROP_JOINTS, BIN_DROP_SETTLE_SEC)
+    drop_settle = max(BIN_DROP_SETTLE_SEC, SLOW_LOAD_DROP_SETTLE_SEC if slow else 0.0)
+    if drop_settle > 0.0:
+        settle_after_arm_move(arm, drop, drop_settle)
 
-    print("[적재] 그리퍼를 열어 주황 호박을 놓습니다.")
+    print("[적재] 그리퍼를 열어 주황 호박을 놓습니다." + (" (저속 적재)" if slow else ""))
     with v2.gripper_profile_off(arm):  # restored once the opening has ended
-        if RELEASE_WHILE_RISING:
+        if RELEASE_WHILE_RISING and not slow:
             release_gripper(arm, default_gripper_value, wait=False)
         else:
             release_gripper(arm, default_gripper_value)
         if is_last and DEPARTURE_AT_LAST_RELEASE:
             departure_signal_gate()  # Pinky departs now (see the flag)
         # This wait is for fruit release, not joint settling; keep it fixed.
-        time.sleep(BIN_SETTLE_SEC)
-        v2.set_motion_load(arm, "empty")  # released: the empty-arm speed again
+        time.sleep(SLOW_LOAD_RELEASE_WAIT_SEC if slow else BIN_SETTLE_SEC)
+        v2.set_motion_load(arm, "transit")  # released: the empty-arm speed again
 
         # Keep the gripper open until it has cleared the robot/bin obstacles.
         print("[적재] 열린 그리퍼 그대로 적재함 상공 자세로 먼저 복귀합니다.")
@@ -1085,7 +1685,7 @@ def deposit_open_then_rise(
             arm,
             v2._BIN_HOVER_JOINTS,
             v2.duration_for_target_joint_speed(
-                v2._BIN_DROP_JOINTS,
+                drop,
                 v2._BIN_HOVER_JOINTS,
                 min_duration=OPEN_GRIPPER_RISE_MIN_DURATION_SEC,
             ),

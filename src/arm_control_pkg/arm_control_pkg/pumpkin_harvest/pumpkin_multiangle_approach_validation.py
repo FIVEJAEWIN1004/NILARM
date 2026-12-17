@@ -28,9 +28,9 @@ from omx_f import OmxFollower
 from . import pumpkin_detected_approach_validation as base
 
 
-# -130 / -100 / -70 added for the new right-side scan views (calibrate them).
+# -130 / -100 / -70, then -60 added for the right-side scan views (calibrate them).
 ALLOWED_OFFSETS_DEG = (
-    -140, -130, -110, -100, -80, -70, -50, -20, 0, 10, 40, 70, 100, 130, 140)
+    -140, -130, -110, -100, -80, -70, -60, -50, -20, 0, 10, 40, 70, 100, 130, 140)
 RECOMMENDED_VALIDATION_OFFSETS_DEG = (-140, -80, 70, 140)
 JOINT1_SAFE_LIMIT_DEG = 145.0
 
@@ -51,6 +51,13 @@ DEFAULT_ANGLE_GRASP_Z_OFFSET_M = {
     70: 0.005,
     130: -0.018,
 }
+
+# A detection may lie this far outside the 9-point calibration hull (pixel
+# hull and its robot-XY hull): the sides / bottom corners of the frame that
+# the 9 points leave out. ~25 px = ~10 mm here; the homography and the
+# nearest spatial samples extrapolate that far. 0 = the hull only.
+HULL_EXPAND_PX = 25.0
+HULL_EXPAND_M = 0.010
 
 APPROACH_CLEARANCES_M = (0.080, 0.030)
 HIGH_MOVE_DURATION_SEC = 12.0
@@ -122,6 +129,16 @@ def load_angle_z_residuals(path: Path | None = None) -> dict[int, float]:
     return residuals
 
 
+def valid_grid_slot(slot: int) -> bool:
+    """Screen-grid sample ids: 1..9 = the old 3x3 cells, N*100 + 1..N*N =
+    an N x N grid (5x5: 501..525). Only distinct cells count at runtime; the
+    correction itself is IDW over the nearest samples by pixel."""
+    if 1 <= slot <= 9:
+        return True
+    size, index = divmod(int(slot), 100)
+    return 3 < size <= 9 and 1 <= index <= size * size
+
+
 def load_angle_spatial_samples(
     path: Path | None = None,
 ) -> dict[int, list[dict]]:
@@ -158,7 +175,7 @@ def load_angle_spatial_samples(
                 or not np.all(np.isfinite(pixel))
                 or not np.all(np.isfinite(xy))
                 or not math.isfinite(z)
-                or not 1 <= slot <= 9
+                or not valid_grid_slot(slot)
                 or np.linalg.norm(xy) > 0.050
                 or abs(z) > 0.050
             ):
@@ -441,10 +458,10 @@ def build_rotated_target(
     angle_residuals=None,
 ):
     u, v = selected_pixel
-    pixel_inside, pixel_margin = base.inside_hull(
+    _pixel_inside, pixel_margin = base.inside_hull(
         (u, v), calibration["image_points"]
     )
-    if not pixel_inside:
+    if pixel_margin < -HULL_EXPAND_PX:
         raise ValueError(
             f"검출 중심이 보정 영상 영역 밖입니다: {pixel_margin:.1f} px"
         )
@@ -475,10 +492,10 @@ def build_rotated_target(
     corrected_reference_xy = (
         raw_reference_xy + central_correction + residual_local
     )
-    reference_inside, reference_margin = base.inside_hull(
+    _reference_inside, reference_margin = base.inside_hull(
         corrected_reference_xy, calibration["robot_points"]
     )
-    if not reference_inside:
+    if reference_margin < -HULL_EXPAND_M:
         raise ValueError(
             "미세보정 후 기준 좌표가 9점 영역 밖입니다: "
             f"{reference_margin * 1000:.1f} mm"

@@ -17,12 +17,14 @@ from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import String
-from std_srvs.srv import SetBool
+from std_srvs.srv import SetBool, Trigger
 
 
 AUTO_REFERENCE_FRAMES = 15
 # Hard ceiling for the ②/⑨ curve and ⑤ in-place turn rates; tune below it.
 NEXT_STOP_MAX_ANGULAR_Z_LIMIT = 0.60
+# ⑤ in-place turn: no forward motion, it brakes to its minimum at the angle.
+WAYPOINT_ROTATE_SPEED_LIMIT = 1.20
 # Hard ceiling for ①/⑨/⑩/⑪/⑫ speeds (linear_speed, next_stop(2)_linear_speed,
 # final_camera/final_straight_linear_speed); the other legs keep max_linear_speed.
 # 0.26 m/s = 92 wheel rpm (r 0.027 m); pinky_bringup clips at 100 rpm (0.283).
@@ -59,6 +61,7 @@ class DriveState:
     STATION_LOAD_WAIT = 'STATION_LOAD_WAIT'
     STATION_TO_NEXT_STOP = 'STATION_TO_NEXT_STOP'
     NEXT_STOP_WAIT = 'NEXT_STOP_WAIT'
+    DEFECT_LOAD_WAIT = 'DEFECT_LOAD_WAIT'
     FINAL_CAMERA_DRIVING = 'FINAL_CAMERA_DRIVING'
     FINAL_STRAIGHT_DRIVING = 'FINAL_STRAIGHT_DRIVING'
     FINAL_REACHED = 'FINAL_REACHED'
@@ -66,11 +69,47 @@ class DriveState:
     FAULT = 'FAULT'
 
 
+# Robot standing still: an odom gap holds instead of faulting (see _odom_ok).
+ODOM_GRACE_STATES = (
+    DriveState.FIRST_POINT_REACHED,
+    DriveState.STATION_WAIT,
+    DriveState.STATION_LOAD_WAIT,
+    DriveState.NEXT_STOP_WAIT,
+    DriveState.DEFECT_LOAD_WAIT,
+    DriveState.STEP_WAIT,
+)
+
+
+def is_station_curve(node) -> bool:
+    """The curve that ends at STATION: ⑦ (after ④⑤), or with
+    station_direct_mode the single ③ -> STATION curve that replaces ④~⑦.
+    Both run on the station_curve_* speed / turn cap / hard stop."""
+    if node.state == DriveState.STATION_MOVE_FROM_WAYPOINT:
+        return True
+    return (node.state == DriveState.STATION_MOVE
+            and bool(getattr(node, 'station_direct_mode', False))
+            and not getattr(node, 'waypoint_station_mode', False))
+
+
 def is_hard_stop_leg(node) -> bool:
-    """⑨ (not ⑩) with next_stop_hard_stop."""
+    """⑨ (not ⑩) with next_stop_hard_stop, ② with first_curve_hard_stop,
+    ⑦ / the direct STATION curve with station_curve_hard_stop."""
+    if node.state == DriveState.CURVE_TO_FIRST_POINT:
+        return bool(getattr(node, 'first_curve_hard_stop', False))
+    if is_station_curve(node):
+        return bool(getattr(node, 'station_curve_hard_stop', False))
     return bool(getattr(node, 'next_stop_hard_stop', False)
                 and node.state == DriveState.STATION_TO_NEXT_STOP
                 and getattr(node, 'next_stop_leg', 1) == 1)
+
+
+def hard_stop_brake_lead(node) -> float:
+    """How much earlier the hard-stop leg triggers its stop (m)."""
+    if node.state == DriveState.CURVE_TO_FIRST_POINT:
+        return float(getattr(node, 'first_curve_brake_lead', 0.0))
+    if is_station_curve(node):
+        return float(getattr(node, 'station_curve_brake_lead', 0.0))
+    return float(getattr(node, 'next_stop_brake_lead', 0.0))
 
 
 # ① and ⑪ follow the left yellow line; a lost line faults in both.
@@ -102,6 +141,13 @@ class CameraStraightDrive(Node):
         # curves keep curve_linear_speed / max_angular_speed.
         self.declare_parameter('first_curve_linear_speed', 0.04)
         self.declare_parameter('first_curve_max_angular_z', 0.15)
+        # ② hard stop like ⑨: no goal slowdown, the stop triggers
+        # first_curve_brake_lead_m earlier (speed ceiling then 0.26 m/s).
+        self.declare_parameter('first_curve_hard_stop', False)
+        self.declare_parameter('first_curve_brake_lead_m', 0.006)
+        # ⑦ the same (STATION curve from the waypoint).
+        self.declare_parameter('station_curve_hard_stop', False)
+        self.declare_parameter('station_curve_brake_lead_m', 0.006)
         self.declare_parameter('station_curve_linear_speed', 0.04)
         self.declare_parameter('station_curve_max_angular_z', 0.15)
         self.declare_parameter('curve_kp_position', 1.5)
@@ -122,6 +168,12 @@ class CameraStraightDrive(Node):
         self.declare_parameter('station_target_right_m', 0.18)
         self.declare_parameter('station_target_yaw_deg', -70.0)
         self.declare_parameter('station_direct_mode', False)
+        # station_direct_mode: STATION from the ② stop pose (after ③'s wait),
+        # one curve instead of ④⑤⑥⑦. Default = ④ 0.10 m + ⑤ 45 deg right +
+        # ⑦ (0.2879 / 0.1533 / -64) composed.
+        self.declare_parameter('station_direct_target_forward_m', 0.1952)
+        self.declare_parameter('station_direct_target_right_m', 0.3120)
+        self.declare_parameter('station_direct_target_yaw_deg', -109.0)
         self.declare_parameter('waypoint_station_mode', False)
         self.declare_parameter('station_direct_start_handle_m', 0.15)
         self.declare_parameter('station_direct_end_handle_m', 0.10)
@@ -172,6 +224,10 @@ class CameraStraightDrive(Node):
         # step_mode only stops before legs >= this number (0 = every leg).
         self.declare_parameter('step_from_leg', 0)
         self.declare_parameter('use_harvest_action', True)
+        # With use_harvest_action: ask the laptop OMX for its pre-scan
+        # (/harvest/prescan) the moment the drive is armed, from this node
+        # (no ros2 CLI start-up on the busy Pi): Pinky first, then the arm.
+        self.declare_parameter('prescan_on_enable', True)
         self.declare_parameter('harvest_target_count', 1)
         self.declare_parameter('next_stop_target_forward_m', 0.29)
         self.declare_parameter('next_stop_target_right_m', 0.29)
@@ -225,6 +281,9 @@ class CameraStraightDrive(Node):
         self.declare_parameter('line_fit_max_residual_px', 12.0)
         self.declare_parameter('frame_timeout_sec', 0.5)
         self.declare_parameter('odom_timeout_sec', 0.5)
+        # Standing still (ODOM_GRACE_STATES): an odom gap holds the robot
+        # this long before FAULT; it goes on once odom is back.
+        self.declare_parameter('odom_wait_timeout_sec', 3.0)
         self.declare_parameter('control_rate_hz', 20.0)
         self.declare_parameter('frame_log_interval_sec', 5.0)
         # Runtime-only S/V widening around the YAML calibration (H fixed).
@@ -251,6 +310,7 @@ class CameraStraightDrive(Node):
         self.command_active = False
         self.last_frame_time = None
         self.last_odom_time = None
+        self.odom_gap_since = None
         self.current_x = None
         self.current_y = None
         self.current_yaw = None
@@ -320,6 +380,7 @@ class CameraStraightDrive(Node):
         self.harvest_cycle_id = 0
         self.harvest_departure_ready = False
         self.harvest_departed_early = False
+        self.harvest_defect_done = False
         self.station_start_x = None
         self.station_start_y = None
         self.station_start_yaw = None
@@ -365,6 +426,7 @@ class CameraStraightDrive(Node):
             1.0 / self.control_rate, self._control_tick)
         self.state_timer = self.create_timer(0.2, self._publish_drive_state)
         self.harvest_action_client = ActionClient(self, Harvest, '/harvest')
+        self.prescan_client = self.create_client(Trigger, '/harvest/prescan')
         self._publish_stop()
         self.get_logger().info(
             'ready but DISABLED; yellow boundary and odom are monitored only')
@@ -404,6 +466,18 @@ class CameraStraightDrive(Node):
             self.get_parameter('first_curve_linear_speed').value)
         self.first_curve_max_angular_z = float(
             self.get_parameter('first_curve_max_angular_z').value)
+        self.first_curve_hard_stop = bool(
+            self.get_parameter('first_curve_hard_stop').value)
+        self.first_curve_brake_lead = float(
+            self.get_parameter('first_curve_brake_lead_m').value)
+        if self.first_curve_brake_lead < 0.0:
+            raise ValueError('first_curve_brake_lead_m must not be negative')
+        self.station_curve_hard_stop = bool(
+            self.get_parameter('station_curve_hard_stop').value)
+        self.station_curve_brake_lead = float(
+            self.get_parameter('station_curve_brake_lead_m').value)
+        if self.station_curve_brake_lead < 0.0:
+            raise ValueError('station_curve_brake_lead_m must not be negative')
         self.station_curve_linear_speed = float(
             self.get_parameter('station_curve_linear_speed').value)
         self.station_curve_max_angular_z = float(
@@ -444,6 +518,12 @@ class CameraStraightDrive(Node):
             self.get_parameter('station_target_yaw_deg').value))
         self.station_direct_mode = bool(
             self.get_parameter('station_direct_mode').value)
+        self.station_direct_target_forward = float(
+            self.get_parameter('station_direct_target_forward_m').value)
+        self.station_direct_target_right = float(
+            self.get_parameter('station_direct_target_right_m').value)
+        self.station_direct_target_yaw_relative = math.radians(float(
+            self.get_parameter('station_direct_target_yaw_deg').value))
         self.waypoint_station_mode = bool(
             self.get_parameter('waypoint_station_mode').value)
         self.station_direct_start_handle = float(
@@ -532,6 +612,8 @@ class CameraStraightDrive(Node):
         self.step_from_leg = int(self.get_parameter('step_from_leg').value)
         self.use_harvest_action = bool(
             self.get_parameter('use_harvest_action').value)
+        self.prescan_on_enable = bool(
+            self.get_parameter('prescan_on_enable').value)
         self.harvest_target_count = int(
             self.get_parameter('harvest_target_count').value)
         self.next_stop_target_forward = float(
@@ -623,6 +705,8 @@ class CameraStraightDrive(Node):
             self.get_parameter('frame_timeout_sec').value)
         self.odom_timeout = float(
             self.get_parameter('odom_timeout_sec').value)
+        self.odom_wait_timeout = max(self.odom_timeout, float(
+            self.get_parameter('odom_wait_timeout_sec').value))
         self.control_rate = float(
             self.get_parameter('control_rate_hz').value)
         self.hsv_adaptive_enabled = bool(
@@ -666,7 +750,10 @@ class CameraStraightDrive(Node):
         for name in ('first_curve', 'station_curve'):
             speed = getattr(self, f'{name}_linear_speed')
             turn = getattr(self, f'{name}_max_angular_z')
-            if not self.curve_min_linear_speed <= speed <= self.max_linear_speed:
+            ceiling = (FINAL_CAMERA_MAX_LINEAR_SPEED
+                       if getattr(self, f'{name}_hard_stop')
+                       else self.max_linear_speed)
+            if not self.curve_min_linear_speed <= speed <= ceiling:
                 raise ValueError(f'invalid {name}_linear_speed')
             if not 0.0 < turn <= NEXT_STOP_MAX_ANGULAR_Z_LIMIT:
                 raise ValueError(
@@ -732,12 +819,17 @@ class CameraStraightDrive(Node):
         if self.test_forward_target >= self.test_forward_max_travel:
             raise ValueError(
                 'test forward target must be below its travel safety limit')
-        if self.waypoint_test_forward_speed > self.max_linear_speed:
+        # ④ with a profile (accel > 0) brakes to its minimum at the target
+        # itself: its own ceiling 0.26 m/s; constant speed keeps 0.10.
+        forward_ceiling = (FINAL_CAMERA_MAX_LINEAR_SPEED
+                           if self.waypoint_forward_accel > 0.0
+                           else self.max_linear_speed)
+        if self.waypoint_test_forward_speed > forward_ceiling:
             raise ValueError('waypoint test forward speed exceeds safety limit')
         if (self.waypoint_test_forward_distance
                 >= self.waypoint_test_forward_max_travel):
             raise ValueError('waypoint test forward target exceeds travel limit')
-        if self.waypoint_test_rotate_speed > NEXT_STOP_MAX_ANGULAR_Z_LIMIT:
+        if self.waypoint_test_rotate_speed > WAYPOINT_ROTATE_SPEED_LIMIT:
             raise ValueError('waypoint test rotate speed exceeds safety limit')
         if self.waypoint_forward_accel < 0.0 or self.waypoint_rotate_accel < 0.0:
             raise ValueError('waypoint accel parameters must be nonnegative')
@@ -1097,7 +1189,7 @@ class CameraStraightDrive(Node):
                 self.current_y - self.final_camera_start_y,
             )
             if self.final_camera_distance >= self.final_camera_distance_target:
-                self._step_gate(12, '⑫ 마지막 직진', self._start_final_straight)
+                self._finish_final_camera_drive()
             return
         if self.state == DriveState.FINAL_STRAIGHT_DRIVING:
             self.final_straight_distance = math.hypot(
@@ -1142,6 +1234,7 @@ class CameraStraightDrive(Node):
             DriveState.STATION_LOAD_WAIT,
             DriveState.STATION_TO_NEXT_STOP,
             DriveState.NEXT_STOP_WAIT,
+            DriveState.DEFECT_LOAD_WAIT,
             DriveState.FINAL_CAMERA_DRIVING,
             DriveState.FINAL_STRAIGHT_DRIVING,
             DriveState.STEP_WAIT,
@@ -1149,8 +1242,7 @@ class CameraStraightDrive(Node):
         if not self.enabled and not (self.sequence_active and sequence_state):
             return
         now = self.get_clock().now()
-        if self._is_stale(now, self.last_odom_time, self.odom_timeout):
-            self._enter_fault('odom timeout')
+        if not self._odom_ok(now):
             return
         if self.state == DriveState.CAMERA_DRIVING:
             self._control_camera_drive(now)
@@ -1184,6 +1276,8 @@ class CameraStraightDrive(Node):
             self._control_curve(now)
         elif self.state == DriveState.NEXT_STOP_WAIT:
             self._control_next_stop_wait(now)
+        elif self.state == DriveState.DEFECT_LOAD_WAIT:
+            self._control_defect_load_wait(now)
         elif self.state == DriveState.FINAL_CAMERA_DRIVING:
             self._control_final_camera_drive(now)
         elif self.state == DriveState.FINAL_STRAIGHT_DRIVING:
@@ -1383,7 +1477,7 @@ class CameraStraightDrive(Node):
             self.station_waypoint_position_tolerance
             if waypoint_move else self.curve_position_tolerance)
         if is_hard_stop_leg(self):
-            position_tolerance += self.next_stop_brake_lead
+            position_tolerance += hard_stop_brake_lead(self)
         yaw_tolerance = (
             self.station_waypoint_yaw_tolerance
             if waypoint_move else self.curve_yaw_tolerance)
@@ -1422,11 +1516,19 @@ class CameraStraightDrive(Node):
         )
         first_curve = self.state == DriveState.CURVE_TO_FIRST_POINT
         if first_curve and (
-                distance_past_target > 0.0
+                distance_past_target > -(hard_stop_brake_lead(self)
+                                         if is_hard_stop_leg(self) else 0.0)
                 or self.curve_progress_index >= len(self.curve_points) - 1):
             # ② must never drive on past its target (a near miss of the 2 cm
             # tolerance used to run on to the travel limit).
             self._finish_first_curve(now, path_complete=True)
+            return
+        if (is_station_curve(self)
+                and is_hard_stop_leg(self)
+                and distance_past_target > -hard_stop_brake_lead(self)):
+            # ⑦ hard stop at its brake lead even if the yaw is still outside
+            # tolerance (no creeping on past the target into the overshoot fault)
+            self._finish_station(path_complete=True)
             return
         if station_move or waypoint_move:
             if distance_past_target > self.station_overshoot_tolerance:
@@ -1477,7 +1579,7 @@ class CameraStraightDrive(Node):
         elif first_curve:
             target_linear_speed = self.first_curve_linear_speed
             turn_limit = self.first_curve_max_angular_z
-        elif self.state == DriveState.STATION_MOVE_FROM_WAYPOINT:
+        elif is_station_curve(self):
             target_linear_speed = self.station_curve_linear_speed
             turn_limit = self.station_curve_max_angular_z
         else:
@@ -1524,9 +1626,13 @@ class CameraStraightDrive(Node):
             )
         command = Twist()
         # ⑨/⑩ keep their own ceiling (validated <= FINAL_CAMERA_MAX_LINEAR_SPEED)
+        own_ceiling = next_stop or (
+            first_curve and getattr(self, 'first_curve_hard_stop', False)) or (
+            is_station_curve(self)
+            and getattr(self, 'station_curve_hard_stop', False))
         command.linear.x = min(
             linear,
-            FINAL_CAMERA_MAX_LINEAR_SPEED if next_stop else self.max_linear_speed)
+            FINAL_CAMERA_MAX_LINEAR_SPEED if own_ceiling else self.max_linear_speed)
         command.angular.z = angular
         self.cmd_pub.publish(command)
         self.last_linear_command = command.linear.x
@@ -1601,6 +1707,7 @@ class CameraStraightDrive(Node):
         self.harvest_goal_handle = None
         self.harvest_departure_ready = False
         self.harvest_departed_early = False
+        self.harvest_defect_done = False
 
     def _send_harvest_goal(self):
         if self.harvest_goal_sent or self.harvest_action_failed:
@@ -1654,6 +1761,9 @@ class CameraStraightDrive(Node):
         self.get_logger().info(
             'Harvest feedback: '
             f'current_count={feedback.current_count}, status={feedback.status}')
+        if feedback.status == 'defect_done':  # 8th: last green one released
+            self.harvest_defect_done = True
+            return
         if (feedback.status != 'departure_ready'
                 or not ENABLE_PINKY_DEPARTURE_AFTER_LAST_RISE
                 or self.harvest_departure_ready):
@@ -1926,6 +2036,41 @@ class CameraStraightDrive(Node):
                 return
         self._control_camera_drive(now)
 
+    def _finish_final_camera_drive(self):
+        """End of ⑪: wait for the defect loads (defect_done at the last green
+        pumpkin's release, else the /harvest result after an early
+        departure_ready), then ⑫."""
+        if self.harvest_departed_early and not self._defect_loads_over():
+            self.command_active = False
+            self.last_linear_command = 0.0
+            self.steering_command = 0.0
+            self._publish_stop(repeat=5)
+            self.state = DriveState.DEFECT_LOAD_WAIT
+            self.get_logger().warning(
+                f'⑪ camera distance={self.final_camera_distance:.3f}m; '
+                'DEFECT_LOAD_WAIT: 불량과실 적재 완료(/harvest 결과)를 기다립니다')
+            return
+        self._step_gate(12, '⑫ 마지막 직진', self._start_final_straight)
+
+    def _defect_loads_over(self):
+        return bool(getattr(self, 'harvest_defect_done', False)
+                    or self.harvest_result_received
+                    or self.harvest_action_failed)
+
+    def _control_defect_load_wait(self, now):
+        self._publish_stop()
+        if not self._defect_loads_over():
+            return
+        if getattr(self, 'harvest_defect_done', False):
+            self.get_logger().warning('마지막 불량과실 놓음(defect_done) -> ⑫')
+        elif self.harvest_success:
+            self.get_logger().warning('불량과실 적재 완료 -> ⑫')
+        else:
+            # The arm run is over either way; staying here forever helps no one.
+            self.get_logger().error(
+                '불량과실 적재 결과 실패/오류; 그래도 ⑫ 진행 (노트북 로그 확인)')
+        self._step_gate(12, '⑫ 마지막 직진', self._start_final_straight)
+
     def _start_final_straight(self, now):
         self.get_logger().warning(
             f'⑪ camera distance={self.final_camera_distance:.3f}m '
@@ -2141,19 +2286,27 @@ class CameraStraightDrive(Node):
         )
         self.station_waypoint_yaw = self._normalize_angle(
             self.curve_start_yaw + self.station_waypoint_yaw_relative)
-        local_y = -self.station_target_right
+        if self.station_direct_mode:  # its own target, from this ② pose
+            forward = self.station_direct_target_forward
+            right = self.station_direct_target_right
+            yaw_relative = self.station_direct_target_yaw_relative
+        else:
+            forward = self.station_target_forward
+            right = self.station_target_right
+            yaw_relative = self.station_target_yaw_relative
+        local_y = -right
         self.station_target_x = (
             self.curve_start_x
-            + cosine * self.station_target_forward
+            + cosine * forward
             - sine * local_y
         )
         self.station_target_y = (
             self.curve_start_y
-            + sine * self.station_target_forward
+            + sine * forward
             + cosine * local_y
         )
         self.station_target_yaw = self._normalize_angle(
-            self.curve_start_yaw + self.station_target_yaw_relative)
+            self.curve_start_yaw + yaw_relative)
         self.curve_target_x = self.station_target_x
         self.curve_target_y = self.station_target_y
         self.curve_target_yaw = self.station_target_yaw
@@ -2219,7 +2372,10 @@ class CameraStraightDrive(Node):
         elapsed = (now - self.station_wait_started_at).nanoseconds / 1e9
         if elapsed < self.station_stop_duration:
             return
-        self._step_gate(4, '④ 직진', self._start_after_station_wait)
+        self._step_gate(
+            4, '④~⑦ STATION 곡선' if (self.station_direct_mode
+                                      and not self.waypoint_station_mode)
+            else '④ 직진', self._start_after_station_wait)
 
     def _start_after_station_wait(self, now):
         if self.test_forward_mode:
@@ -2600,6 +2756,11 @@ class CameraStraightDrive(Node):
             response.success = False
             response.message = 'cannot enable: no fresh odom'
             return response
+        if (self.use_harvest_action
+                and not self.harvest_action_client.server_is_ready()):
+            response.success = False
+            response.message = 'cannot enable: no /harvest server'
+            return response
 
         self.start_x = self.current_x
         self.start_y = self.current_y
@@ -2617,7 +2778,31 @@ class CameraStraightDrive(Node):
         self.get_logger().warning(response.message)
         self._publish_media(self.display_mode_pub, 'IMAGE')
         self._publish_media(self.music_pub, 'START')
+        if self.use_harvest_action and self.prescan_on_enable:
+            self._request_prescan()
         return response
+
+    def _request_prescan(self):
+        """Best effort: a failed pre-scan only means /harvest scans at STATION."""
+        if not self.prescan_client.service_is_ready():
+            self.get_logger().warning(
+                'pre-scan: /harvest/prescan not available, '
+                '/harvest will scan at STATION')
+            return
+        future = self.prescan_client.call_async(Trigger.Request())
+
+        def done(fut):
+            result = fut.result() if fut.exception() is None else None
+            if result is not None and result.success:
+                self.get_logger().info(
+                    f'pre-scan: OMX scanning while Pinky drives ({result.message})')
+            else:
+                detail = (result.message if result is not None
+                          else repr(fut.exception()))
+                self.get_logger().warning(
+                    f'pre-scan: not started, /harvest will scan at STATION ({detail})')
+
+        future.add_done_callback(done)
 
     def _publish_media(self, publisher, text):
         # LCD/music are cosmetic: never let them affect driving.
@@ -2681,6 +2866,31 @@ class CameraStraightDrive(Node):
         self.steering_command = 0.0
         self._publish_stop(repeat=3)
         self.get_logger().info('camera drive DISABLED')
+
+    def _odom_ok(self, now) -> bool:
+        """Fresh odom: go on. Stale while standing still (ODOM_GRACE_STATES,
+        e.g. waiting at the station for departure_ready): hold stopped up to
+        odom_wait_timeout_sec (a single 0.5 s gap there faulted a whole run,
+        2026-11-08). Stale while moving, or past that: FAULT, as before."""
+        if not self._is_stale(now, self.last_odom_time, self.odom_timeout):
+            if self.odom_gap_since is not None:
+                gap = (now - self.odom_gap_since).nanoseconds / 1e9
+                self.get_logger().warning(
+                    f'odom back after a {gap:.2f} s gap; continuing')
+                self.odom_gap_since = None
+            return True
+        if (self.state in ODOM_GRACE_STATES
+                and not self._is_stale(
+                    now, self.last_odom_time, self.odom_wait_timeout)):
+            if self.odom_gap_since is None:
+                self.odom_gap_since = now
+                self.get_logger().warning(
+                    f'odom stale while stopped ({self.state}); holding '
+                    f'up to {self.odom_wait_timeout:.1f} s for it to return')
+            self._publish_stop()
+            return False
+        self._enter_fault('odom timeout')
+        return False
 
     def _enter_fault(self, reason):
         if self.state == DriveState.FAULT:

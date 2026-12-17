@@ -55,6 +55,9 @@ def generate_launch_description():
             # true (pinky_drive_test): stop after every leg, ENTER = next leg.
             'step_mode': ParameterValue(
                 LaunchConfiguration('step_mode'), value_type=bool),
+            # step_mode stops before legs >= this (0 = every leg).
+            'step_from_leg': ParameterValue(
+                LaunchConfiguration('step_from_leg'), value_type=int),
         }])
 
     # Losing motors, camera or the driver must not leave a half-running robot.
@@ -69,4 +72,5 @@ def generate_launch_description():
     return LaunchDescription(
         [DeclareLaunchArgument('use_harvest_action', default_value='true'),
          DeclareLaunchArgument('step_mode', default_value='false'),
+         DeclareLaunchArgument('step_from_leg', default_value='0'),
          bringup, camera, status_display, drive] + stop_on_exit)

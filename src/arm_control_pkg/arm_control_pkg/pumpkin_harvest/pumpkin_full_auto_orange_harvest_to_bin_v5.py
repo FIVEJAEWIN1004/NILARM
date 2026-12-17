@@ -21,6 +21,10 @@ from . import pumpkin_full_auto_orange_harvest_to_bin_v4 as v4
 
 # Existing A/B convention: +joint1 / +robot-Y side is A, -Y side is B.
 A_IS_POSITIVE_Y = True
+COMPETITION_TITLE = "제7회 본선 출력"  # harvest_8th swaps it during its runs
+# Ripe bin release height above the taught drop pose (harvest_8th: 0.040).
+# The slow load (from the 7th pumpkin) stays 30 mm whatever this is.
+BIN_DROP_RAISE_M = 0.050
 _SPEED_CONFIGURED = False
 
 
@@ -51,7 +55,7 @@ def print_competition_summary(
     print("===================================")
 
     display_result = f"A-{a_ripe} / B-{b_ripe}"
-    print("\n========== 제7회 본선 출력 ==========")
+    print(f"\n========== {COMPETITION_TITLE} ==========")
     print(display_result)
     print("======================================")
 
@@ -115,18 +119,37 @@ def run_harvest(
         scan.emit_feedback(feedback_callback, in_hand["index"], "departure_ready")
         print("[로봇팔 정리] Pinky 출발 후 마지막 정리 자세를 계속 수행합니다.")
 
+    def targets_done(successes) -> None:
+        # The last target was skipped (missed / not found again): no release
+        # sent the signal, so Pinky departs now instead of after the park.
+        if (v4.ENABLE_PINKY_DEPARTURE_AFTER_LAST_RISE and not in_hand["sent"]
+                and successes > 0
+                and not (cancel_callback is not None and cancel_callback())):
+            in_hand["sent"] = True
+            print("[출발 허가] 남은 호박을 못 잡고 끝났습니다. 정리 전에 Pinky "
+                  "출발을 허가합니다.")
+            scan.emit_feedback(feedback_callback, successes, "departure_ready")
+        v4.after_last_target(successes)
+        v4._last_pumpkin_cleanup_completed = True  # the fast final park too
+
     v4.departure_signal_gate = departure_gate
+    scan.on_targets_done = targets_done
     # Pre-scan: grasp the first pumpkin, then wait at bin hover for /harvest.
     v4.wait_at_hover_before_first_drop = before_harvest
 
     # Release 50 mm above the taught drop pose: the pumpkin falls into the
     # bin, the arm descends and rises 50 mm less (0.0 = the taught pose).
-    v2.DROP_RAISE_M = 0.050
+    # From v2.SLOW_LOAD_FROM_PUMPKIN on: release lower (the pumpkin falls
+    # less into the filling bin), still 30 mm above the taught pose.
+    v2.DROP_RAISE_M = 0.050 - v4.SLOW_LOAD_DROP_LOWER_M  # not BIN_DROP_RAISE_M
+    _, v2._BIN_SLOW_DROP_JOINTS, _ = v2.load_adjusted_bin_poses()
+    v2.DROP_RAISE_M = BIN_DROP_RAISE_M
     (
         v2._BIN_HOVER_JOINTS,
         v2._BIN_DROP_JOINTS,
         saved_drop_m,
     ) = v2.load_adjusted_bin_poses()
+    v4.reset_bin_side_poses()  # plus side: shifted per pumpkin at the grasp
 
     calibration = scan.base.load_calibrations()
     v2._BIN_FOLDED_JOINTS = np.asarray(

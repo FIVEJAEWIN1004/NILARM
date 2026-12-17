@@ -69,6 +69,10 @@ LIFT_TO_FOLD_VIA_SPEED_DPS = 5.0
 
 _BIN_HOVER_JOINTS: np.ndarray | None = None
 _BIN_DROP_JOINTS: np.ndarray | None = None
+# The drop pose from SLOW_LOAD_FROM_PUMPKIN on (v5: 20 mm below the usual).
+_BIN_SLOW_DROP_JOINTS: np.ndarray | None = None
+# True while the held pumpkin is one of those (set at the grasp).
+_slow_load = False
 _BIN_FOLDED_JOINTS: np.ndarray | None = None
 _ORIGINAL_PRINT_SUMMARY = scan.print_summary
 _precomputed_harvest_plans: dict[int, "HarvestPlan"] = {}
@@ -113,8 +117,15 @@ def gripper_profile_off(arm):
                         omx_config.PROFILE_ACCELERATION, joints=gripper)
 
 
+# The bin fills up: from this pumpkin on (1-based count of loaded ones) it
+# is carried as fast as before, but stops at bin hover and descends on v4's
+# gentler "held_slow" load to _BIN_SLOW_DROP_JOINTS, so it does not bounce
+# out. 0 = never.
+SLOW_LOAD_FROM_PUMPKIN = 7
+
+
 def set_motion_load(arm, load: str) -> None:
-    """Load-graded speed: "empty" / "held" / "descent" (v4's
+    """Load-graded speed: "empty" (scan) / "transit" / "held" / "descent" (v4's
     LoadAwareOmxFollower); any other arm ignores it."""
     set_load = getattr(arm, "set_load", None)
     if set_load is not None:
@@ -193,6 +204,25 @@ def lift_via_ratio() -> float:
     the top approach stage (scan.grasp.APPROACH_CLEARANCES_M[0])."""
     top, plus30 = scan.grasp.APPROACH_CLEARANCES_M[:2]
     return min(1.0, (LIFT_TO_FOLD_VIA_CLEARANCE_M - plus30) / (top - plus30))
+
+
+def select_bin_side(arm, plus: bool) -> None:
+    """At the grasp: set the bin poses for this pumpkin; v4 shifts plus side."""
+
+
+def fast_descent_to_plus30(arm, joints_stages) -> None:
+    """After the stop above the pumpkin, before the final descent; v4 goes
+    down to +30 mm fast (the final descent then starts there)."""
+
+
+def before_next_approach(arm, cluster) -> None:
+    """Before planning the approach to `cluster` from where the arm is; v4
+    goes via the plus-side mid pose from the bin hover."""
+
+
+def held_return_poses(arm, prealign):
+    """(fold, raised bin hover or None); v4 raises the plus side."""
+    return np.asarray(prealign, dtype=float), None
 
 
 def plan_direct_lift_to_escape(arm, actual_start, joints_stages, prealign):
@@ -649,6 +679,15 @@ def cluster_has_view_angle(cluster: scan.PumpkinCluster, angle: int) -> bool:
 # Positive Z is upward.  These competition-only residuals adjust the complete
 # approach stack and final grasp height for the selected observation angle.
 ANGLE_GRASP_Z_OFFSET_M = scan.multi.DEFAULT_ANGLE_GRASP_Z_OFFSET_M
+# Field trim added on top of whatever the calibration gives (spatial or
+# per-angle), every pumpkin whose height correction angle is the key.
+# -130: grasped too low (+2 mm up). Recalibrated that angle -> remove it.
+# 2026-11-09: every plus view (70/100/130) 2 mm lower, then 2 mm more (user's field calls).
+# 2026-11-09: -130 2 mm lower again (+2 -> 0), then 2 mm more (-> -2; 0 mm in all with GRASP_Z_TRIM_M).
+ANGLE_GRASP_Z_TRIM_M = {-130: -0.002, 70: -0.004, 100: -0.004, 130: -0.004}
+# Field trim for every angle, added on top of the per-angle one above
+# (-130: +2 + 2 = +4 mm in all). Positive = grasp higher.
+GRASP_Z_TRIM_M = 0.002
 
 
 def apply_angle_grasp_z_offset(target: dict, commanded_offset_deg: float) -> dict:
@@ -662,6 +701,7 @@ def apply_angle_grasp_z_offset(target: dict, commanded_offset_deg: float) -> dic
         )
     else:
         z_offset = float(spatial_z)
+    z_offset += GRASP_Z_TRIM_M + ANGLE_GRASP_Z_TRIM_M.get(angle, 0.0)
     result = dict(target)
     result["angle_grasp_z_offset_m"] = z_offset
     result["planned_grasp_z"] = float(target["planned_grasp_z"]) + z_offset
@@ -918,8 +958,12 @@ def move_held_pumpkin_to_bin(
     if _BIN_FOLDED_JOINTS is None:
         raise RuntimeError("적재함 운반 자세가 준비되지 않았습니다.")
     if held_transport_to_drop(arm, prealign_joints, joints_stages):
-        _held_at_bin_drop = True
+        if _slow_load or _held_at_bin_hover:  # stopped at hover (slow / first)
+            _held_at_bin_hover = True
+        else:
+            _held_at_bin_drop = True
         return
+    prealign_joints, hover_up = held_return_poses(arm, prealign_joints)
 
     # All lift IK stages remain validated even when only +80 mm is commanded.
     lift_path = [np.asarray(arm.joints(), dtype=float)] + [
@@ -1017,8 +1061,14 @@ def move_held_pumpkin_to_bin(
             current_duration=current_duration,
             minimum_duration=HELD_BIN_ROTATION_MIN_DURATION_SEC,
         )
+        if hover_up is not None:  # plus side: swing over Pinky higher
+            arm.move_joints(hover_up, duration=hover_duration)
+            arm.move_joints(_BIN_HOVER_JOINTS, duration=duration_for_target_joint_speed(
+                hover_up, _BIN_HOVER_JOINTS, min_duration=LIFT_STEP_MIN_DURATION_SEC))
+            _held_at_bin_hover = True
+            return
         drop_duration = (
-            None if _BIN_DROP_JOINTS is None
+            None if _BIN_DROP_JOINTS is None or _slow_load
             else hover_to_drop_blend_duration(_BIN_HOVER_JOINTS, _BIN_DROP_JOINTS)
         )
         if drop_duration is not None:
@@ -1137,10 +1187,11 @@ def harvest_one_direct(
     harvest_index: int,
     harvest_total: int,
 ):
-    global _current_target
-    set_motion_load(arm, "empty")  # nothing held before the grasp
+    global _current_target, _slow_load
+    set_motion_load(arm, "transit")  # nothing held before the grasp
     cycle_timer.reset()
     _current_target = cluster
+    before_next_approach(arm, cluster)
     current_joints = np.asarray(arm.joints(), dtype=float)
     bypass_high_delta_guard = bool(
         direct_hover_approach_delta_guard_bypass_enabled()
@@ -1241,7 +1292,7 @@ def harvest_one_direct(
                 f"[연속 파지 접근 fallback] {error}; 기존 정지형 "
                 "⑫~⑬ 접근을 사용합니다."
             )
-            set_motion_load(arm, "empty")
+            set_motion_load(arm, "transit")
             use_continuous_to_grasp = False
 
     high_approach_was_commanded = False
@@ -1283,6 +1334,8 @@ def harvest_one_direct(
             high_approach_was_commanded = True
     use_staged_final_approach = not use_continuous_to_grasp
     cycle_timer.lap(f"{harvest_index}번 회전·상공 이동")
+    if high_approach_was_commanded:
+        fast_descent_to_plus30(arm, joints_stages)
     # The descent to grasp keeps the default speed and servo profile.
     set_motion_load(arm, "descent")
     if use_staged_final_approach and direct_final_approach_enabled():
@@ -1338,13 +1391,9 @@ def harvest_one_direct(
             )
 
     cycle_timer.lap(f"{harvest_index}번 하강")
-    print("[집기] 전류 제한을 사용해 그리퍼를 닫습니다.")
+    print("[집기] 전류 제한을 사용해 그리퍼를 닫고 계속 쥡니다.")
     with gripper_profile_off(arm):
-        arm.close_gripper(
-            duration=GRIPPER_CLOSE_DURATION_SEC,
-            stall_guard=True,
-            wait=True,
-        )
+        scan.force_grasp(arm, GRIPPER_CLOSE_DURATION_SEC)
     cycle_timer.lap(f"{harvest_index}번 집기")
     if scan.grasp_missed(arm):
         # Shut on nothing: open again, rise back to +80 mm (the descent's path
@@ -1362,11 +1411,32 @@ def harvest_one_direct(
         )
         set_motion_load(arm, "empty")
         return scan.GRASP_MISSED
-    set_motion_load(arm, "held")
+    _slow_load = 0 < SLOW_LOAD_FROM_PUMPKIN <= harvest_index
+    plus_side = float(np.asarray(arm.joints(), dtype=float)[0]) > 0.0
+    select_bin_side(arm, plus_side)
+    # v4: the plus side (over Pinky) carries with a gentler acceleration
+    set_motion_load(arm, "held_plus" if plus_side else "held")
 
     holding = True
     try:
-        move_held_pumpkin_to_bin(arm, prealign, joints_stages)
+        try:
+            move_held_pumpkin_to_bin(arm, prealign, joints_stages)
+        except scan.GraspLost as lost:
+            # Slipping out after the lift (scan.check_grip_after_lift): put
+            # it back down here, rise to +80 mm, missed-grasp retry.
+            print(f"[리프트 중 미끄러짐] {harvest_index}번: {lost}. "
+                  "내려놓고 +80mm로 올라가 다시 찾습니다.")
+            arm.gripper(default_gripper_value,
+                        duration=scan.grasp.GRIPPER_OPEN_DURATION_SEC / 4.0,
+                        stall_guard=False, wait=True)
+            arm.move_joints(
+                joints_stages[0],
+                duration=duration_for_target_joint_speed(
+                    np.asarray(arm.joints(), dtype=float), joints_stages[0],
+                    min_duration=LIFT_STEP_MIN_DURATION_SEC),
+            )
+            set_motion_load(arm, "empty")
+            return scan.GRASP_MISSED
         cycle_timer.lap(f"{harvest_index}번 들어올림·운반")
         deposit_and_prepare_next(
             arm,

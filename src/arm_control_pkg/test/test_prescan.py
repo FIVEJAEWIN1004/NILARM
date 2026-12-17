@@ -200,7 +200,7 @@ def test_new_prescan_supersedes_unclaimed_old_one():
     assert run.max_active == 1
 
 
-def test_partial_harvest_stays_failure():
+def test_partial_harvest_still_lets_pinky_depart():
     run = FakeRun(harvest_ok=False)
     coordinator, ready = make(run)
     coordinator.request_prescan()
@@ -208,7 +208,8 @@ def test_partial_harvest_stays_failure():
 
     result = coordinator.harvest(None)
 
-    assert result.harvested_count == 1 and not success(result)
+    # 1 of 2 loaded, the run ended normally: Pinky must not stay at STATION
+    assert result.harvested_count == 1 and success(result)
 
 
 def test_harvest_error_after_prescan_reaches_the_goal():
@@ -341,3 +342,26 @@ def test_server_prescan_service_rules():
     finally:
         node.destroy_node()
         rclpy.shutdown()
+
+
+def test_departs_when_some_pumpkins_were_missed():
+    # 10 detected, 9 loaded (one still missed after its retry): Pinky goes on
+    assert server._is_harvest_success(True, 1, 10, 10, 9)
+    assert not server._is_harvest_success(True, 1, 10, 10, 0)  # nothing loaded
+    assert not server._is_harvest_success(True, 1, 0, 0, 0)    # nothing found
+    assert not server._is_harvest_success(False, 3, 10, 10, 2)  # fixed target
+
+
+def test_lcd_result_is_shown_when_harvest_claims_not_at_the_gate():
+    # A green pumpkin loaded first reaches the gate (first ripe one at the bin
+    # hover) seconds after Pinky's /harvest: the LCD must not wait for it.
+    run = FakeRun()
+    coordinator, ready = make(run)
+    assert coordinator.request_prescan()[0]
+    assert ready.wait(TIMEOUT)
+    session = coordinator._session
+    at_gate = []
+    coordinator.harvest(
+        None, display_result_callback=lambda text: at_gate.append(
+            (text, session.reached_gate)))
+    assert at_gate == [('A-1 / B-1', False)]  # once, before the gate opened

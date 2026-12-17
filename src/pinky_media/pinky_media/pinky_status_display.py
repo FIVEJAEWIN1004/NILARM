@@ -21,6 +21,7 @@ from pinkylib import LED
 
 RED = (255, 0, 0)
 GREEN = (0, 255, 0)
+OFF = (0, 0, 0)
 LCD_SIZE = (320, 240)
 FONT_CANDIDATES = (
     '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc',
@@ -43,6 +44,9 @@ class PinkyStatusDisplay(Node):
         self.declare_parameter('display_mode_topic', '/pinky/display_mode')
         # Empty = keroro.jpg from the pinky_media package share directory.
         self.declare_parameter('image_path', '')
+        # LED off until the first nonzero /cmd_vel (the drive started), e.g.
+        # through ksam_nilarm_ready's DISABLED standby; then RED/GREEN.
+        self.declare_parameter('led_off_until_moving', True)
 
         self._epsilon = float(self.get_parameter('cmd_vel_epsilon').value)
         self._cmd_vel_timeout = float(
@@ -57,6 +61,8 @@ class PinkyStatusDisplay(Node):
 
         self._last_cmd_vel_time = None
         self._current_led_state = None
+        self._drive_started = not bool(
+            self.get_parameter('led_off_until_moving').value)
         self._led = None
         self._lcd = None
         self._closed = False
@@ -105,8 +111,8 @@ class PinkyStatusDisplay(Node):
         )
         self.create_timer(0.1, self._cmd_vel_watchdog)
         self.get_logger().info(
-            'Pinky status display ready: /cmd_vel moving=GREEN, '
-            'stopped/timeout=RED')
+            'Pinky status display ready: LED off until the drive starts, then '
+            '/cmd_vel moving=GREEN, stopped/timeout=RED')
 
     def _cmd_vel_callback(self, message):
         self._last_cmd_vel_time = time.monotonic()
@@ -125,10 +131,15 @@ class PinkyStatusDisplay(Node):
             self._set_led_state(False, f'/cmd_vel timeout ({age:.2f}s)')
 
     def _set_led_state(self, moving, reason):
-        desired_state = 'GREEN' if moving else 'RED'
+        if moving:
+            self._drive_started = True
+        if not self._drive_started:  # standby: dark until the drive starts
+            desired_state, color = 'OFF', OFF
+        else:
+            desired_state = 'GREEN' if moving else 'RED'
+            color = GREEN if moving else RED
         if desired_state == self._current_led_state or self._led is None:
             return
-        color = GREEN if moving else RED
         try:
             self._led.fill(color)
             self._current_led_state = desired_state

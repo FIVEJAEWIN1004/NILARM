@@ -347,8 +347,10 @@ def test_flag_off_keeps_result_based_departure(monkeypatch):
     assert ("fb", 4, "completed") in events
 
 
-def test_missed_pumpkin_never_signals_departure(monkeypatch):
-    # 2nd pumpkin's IK fails: 3 of 4 harvested, the "last" index is never hit.
+def test_missed_pumpkin_still_signals_departure_at_the_last(monkeypatch):
+    # 2nd pumpkin's IK fails: 3 of 4 harvested. The run shrinks to 3, so the
+    # real last one still sends departure_ready (Pinky departs on a partial
+    # harvest anyway, server._is_harvest_success).
     events = []
     install_fake_hardware(monkeypatch, events, FOUR)
     no_stdin(monkeypatch)
@@ -366,8 +368,8 @@ def test_missed_pumpkin_never_signals_departure(monkeypatch):
     result = v5.run_harvest(
         feedback_callback=lambda c, s: feedback.append((c, s)))
     assert result.harvested_count == 3 and result.attempted_count == 4
-    assert not any(s == "departure_ready" for _c, s in feedback)
-    assert feedback[-1] == (3, "failed")
+    assert [c for c, s in feedback if s == "departure_ready"] == [3]
+    assert feedback[-1] == (3, "failed")  # still reported as not all
 
 
 @pytest.mark.parametrize(("fail_at", "at_release"), [
@@ -568,8 +570,50 @@ def test_load_phases_wrap_descent_held_and_release(monkeypatch):
         # ... the held phase starts right after it and lasts until release
         assert kinds[close + 1] == "held"
         release = kinds.index("open", close)
-        assert "empty" not in kinds[close + 1:release]
-        assert kinds[release + 1] == "empty"
+        assert "transit" not in kinds[close + 1:release]
+        assert kinds[release + 1] == "transit"
+
+
+def test_slow_load_from_the_nth_pumpkin(monkeypatch):
+    """Pumpkins 3, 4 (SLOW_LOAD_FROM_PUMPKIN = 3): carried on "held" as
+    before, only the bin descent switches to "held_slow"."""
+    events = []
+    install_fake_hardware(monkeypatch, events, FOUR)
+    no_stdin(monkeypatch)
+    monkeypatch.setattr(poses, "SLOW_LOAD_FROM_PUMPKIN", 3)
+
+    class LoadFakeOmx(FakeOmx):
+        def set_load(self, load):
+            events.append(("load", load))
+
+    monkeypatch.setattr(scan, "OmxFollower", lambda: LoadFakeOmx(events))
+    assert v5.run_harvest(target_count=None).harvested_count == 4
+    held = [e[1] for e in events if e[0] == "load" and e[1].startswith("held")]
+    assert held == ["held", "held", "held", "held_slow", "held", "held_slow"]
+    assert poses._BIN_SLOW_DROP_JOINTS is not None
+
+
+@pytest.mark.parametrize("slow", [False, True])
+def test_slow_load_descends_lower_and_releases_before_rising(monkeypatch, slow):
+    events, sleeps, release_waits, loads = [], [], [], []
+    install_poses(monkeypatch)
+    monkeypatch.setattr(poses, "_slow_load", slow)
+    monkeypatch.setattr(poses, "_BIN_SLOW_DROP_JOINTS", np.full(5, 2.5))
+    monkeypatch.setattr(deposit.time, "sleep", sleeps.append)
+    monkeypatch.setattr(deposit, "departure_signal_gate", lambda: None)
+    monkeypatch.setattr(deposit, "release_gripper",
+                        lambda _arm, _v, wait=True: release_waits.append(wait))
+    monkeypatch.setattr(deposit, "move_on_profile",
+                        lambda _arm, *_a: events.append(("rise",)))
+    monkeypatch.setattr(poses, "set_motion_load", lambda _arm, load: loads.append(load))
+    arm = RecordingArm(events)
+    deposit.deposit_open_then_rise(arm, {"camera_joints": np.zeros(5)},
+                                   default_gripper_value=0.3, is_last=False)
+    descents = [e[1] for e in events if e[0] == "move"]
+    assert descents[-1] == tuple(np.full(5, 2.5 if slow else 2.0))
+    assert release_waits == [slow]  # slow: wait for the full opening
+    assert loads == (["held_slow", "transit"] if slow else ["transit"])
+    assert (deposit.SLOW_LOAD_RELEASE_WAIT_SEC in sleeps) == slow
 
 
 # --- grasp miss: look again from the view that saw it, retry once -----------
@@ -586,9 +630,9 @@ def run_with_misses(monkeypatch, misses, find_again=True):
     looks = []
     real_nearest = scan.nearest_ripe_cluster
 
-    def nearest(clusters, x, y, distance):
-        looks.append((x, y))
-        return real_nearest(clusters, x, y, distance) if find_again else None
+    def nearest(clusters, x, y, distance, pending=()):
+        looks.append((x, y, len(pending)))
+        return real_nearest(clusters, x, y, distance, pending) if find_again else None
 
     monkeypatch.setattr(scan, "nearest_ripe_cluster", nearest)
     events, result = run_recorded(monkeypatch)
@@ -599,6 +643,8 @@ def test_missed_grasp_looks_again_and_the_retry_harvests_it(monkeypatch):
     events, result, closes, looks = run_with_misses(monkeypatch, {2})
     assert result.harvested_count == 4 and result.attempted_count == 4
     assert closes == 5 and len(looks) == 1   # pumpkin 2: miss, look, grasp again
+    # found at the first re-scan view: the other two views are skipped
+    assert looks[0][2] == 2  # pumpkins 3 and 4 are still queued: never picked
     assert [e[0] for e in events].count("open") == 4  # 4 releases into the bin
     assert ("fb", 4, "completed") in events
 
@@ -613,10 +659,157 @@ def test_second_miss_skips_that_pumpkin(monkeypatch):
 
 def test_missed_pumpkin_not_found_again_is_skipped(monkeypatch):
     events, result, closes, looks = run_with_misses(monkeypatch, {2}, find_again=False)
-    assert result.harvested_count == 3 and closes == 4 and len(looks) == 1
+    # not found: every view of that side is looked at (one check per view)
+    assert result.harvested_count == 3 and closes == 4 and len(looks) == 3
     assert ("fb", 3, "failed") in events
 
 
 def test_miss_threshold_between_closed_and_holding():
     # empty close reaches ~0.0; holding a pumpkin it stops near 0.16
     assert 0.0 < scan.GRASP_MISS_MAX_OPENING < 0.16
+
+
+@pytest.mark.parametrize("angle,trim", [(-130, 0.004), (-100, 0.002)])
+def test_angle_z_trim_raises_the_whole_stack(monkeypatch, angle, trim):
+    monkeypatch.setattr(poses, "GRASP_Z_TRIM_M", 0.002)
+    monkeypatch.setattr(poses, "ANGLE_GRASP_Z_TRIM_M", {-130: 0.002})
+    target = {"spatial_grasp_z_residual_m": -0.007, "planned_grasp_z": 0.010,
+              "xyz_stages": [np.array([0.1, 0.1, 0.09]), np.array([0.1, 0.1, 0.04])]}
+    out = poses.apply_angle_grasp_z_offset(target, angle)
+    assert out["planned_grasp_z"] == pytest.approx(0.010 - 0.007 + trim)
+    assert out["xyz_stages"][1][2] == pytest.approx(0.04 - 0.007 + trim)
+    assert target["planned_grasp_z"] == 0.010  # the input is not changed
+
+
+def test_skipped_pumpkin_still_lets_the_last_one_send_departure(monkeypatch):
+    events = []
+    feedback = []
+    install_fake_hardware(monkeypatch, events, [(0.10, 0.10), (0.20, 0.10), (0.25, -0.20)])
+    no_stdin(monkeypatch)
+    zeros = np.zeros(5)
+
+    def plan(_arm, xyz_stages, *_args, **_kwargs):
+        if abs(float(xyz_stages[0][0]) - 0.20) < 1e-6:  # the middle one: IK fails
+            raise ValueError("unreachable")
+        return zeros, 10.0, [np.full(5, i, dtype=float) for i in range(4)], None
+
+    monkeypatch.setattr(scan.multi, "plan_fixed_pose_stages_from_folded_pose", plan)
+    result = v5.run_harvest(
+        target_count=None, require_departure_confirmation=False,
+        feedback_callback=lambda count, status: feedback.append((count, status)))
+
+    assert result.harvested_count == 2 and result.attempted_count == 3
+    assert (2, "departure_ready") in feedback  # sent at the real last release
+
+
+def test_rescan_finding_an_unlisted_pumpkin_loads_it_too(monkeypatch):
+    """Miss on pumpkin 2: its re-scan also sees (0.30, 0.00), which the first
+    scan never listed. It joins the targets and is loaded (5 of 4 detected)."""
+    closes = {"n": 0}
+
+    def missed(_arm):
+        closes["n"] += 1
+        return closes["n"] == 2
+
+    real_install = install_fake_hardware
+
+    def install_with_rescan(mp, events, pumpkins):
+        real_install(mp, events, pumpkins)
+        views = {"n": 0}
+
+        def observe(_model, cap, *args):
+            if args[-2] != float(scan.SCAN_OFFSETS_DEG[0]):
+                return [], cap
+            views["n"] += 1
+            seen = pumpkins if views["n"] == 1 else pumpkins[1:] + [(0.30, 0.00)]
+            return [fake_track(x, y) for x, y in seen], cap
+
+        mp.setattr(scan, "observe_angle", observe)
+
+    monkeypatch.setattr(scan, "grasp_missed", missed)
+    monkeypatch.setattr(__import__(__name__), "install_fake_hardware", install_with_rescan)
+    events, result = run_recorded(monkeypatch)
+    assert result.harvested_count == 5
+    assert [e[0] for e in events].count("open") == 5
+    assert ("fb", 5, "completed") in events
+
+
+def test_rescan_extras_skip_pumpkins_still_expected():
+    found = [scan.PumpkinCluster(0.10, 0.10, []), scan.PumpkinCluster(0.30, 0.0, [])]
+    for c in found:
+        c.label = lambda: "ORANGE"
+        c.best_orange = lambda: object()
+    expected = [scan.PumpkinCluster(0.12, 0.11, [])]  # 22 mm: the same pumpkin
+    assert scan.rescan_extras(found, expected) == [found[1]]
+
+
+# --- 2026-11-09: loss check after the lift, slip reflex ---------------------
+
+def test_pumpkin_slipping_out_at_the_lift_is_put_down_and_retried(monkeypatch):
+    carries = {"n": 0}
+    real = poses.move_held_pumpkin_to_bin
+
+    def carry(*args):
+        carries["n"] += 1
+        if carries["n"] == 2:  # pumpkin 2 slips out during its lift
+            raise scan.GraspLost("test")
+        return real(*args)
+
+    monkeypatch.setattr(poses, "move_held_pumpkin_to_bin", carry)
+    events, result, closes, looks = run_with_misses(monkeypatch, set())
+    assert result.harvested_count == 4 and result.attempted_count == 4
+    assert closes == 5 and len(looks) == 1   # put down, looked again, regrasped
+    assert [e[0] for e in events].count("open") == 4  # 4 releases into the bin
+
+
+def test_trapezoid_carry_checks_the_grip_right_after_the_lift(monkeypatch):
+    calls = []
+    monkeypatch.setattr(deposit, "move_on_profile",
+                        lambda arm, q, d, label: calls.append(label))
+    monkeypatch.setattr(scan, "check_grip_after_lift",
+                        lambda _arm: calls.append("check"))
+    monkeypatch.setattr(deposit, "ENABLE_TRAPEZOID_HELD_TRANSPORT", True)
+    monkeypatch.setattr(deposit, "wait_at_hover_before_first_drop", None)
+    monkeypatch.setattr(poses, "_BIN_HOVER_JOINTS", np.zeros(5))
+    monkeypatch.setattr(poses, "_BIN_DROP_JOINTS", np.zeros(5))
+    monkeypatch.setattr(poses, "_BIN_FOLDED_JOINTS", np.zeros(5))
+    monkeypatch.setattr(poses, "_slow_load", False)
+    monkeypatch.setattr(deposit, "HELD_TRANSPORT_SKIP_FOLD", True)
+    monkeypatch.setattr(deposit, "held_return_poses", lambda arm, p: (np.zeros(5), None))
+    monkeypatch.setattr(poses, "set_motion_load", lambda arm, name: None)
+    monkeypatch.setattr(deposit.time, "sleep", lambda _s: None)
+    arm = type("A", (), {"joints": lambda self: np.zeros(5), "load": "held"})()
+    stages = [np.full(5, 0.1)] * 4
+    assert deposit.trapezoid_held_transport(arm, np.zeros(5), stages)
+    assert calls[:2] == ["+40mm 리프트", "check"]
+
+
+class GripBus:
+    def __init__(self, ticks):
+        self.ticks = ticks
+
+    def read(self, _id, item):
+        return self.ticks if item == scan.omx_robot.ct.PRESENT_POSITION else 500
+
+
+def test_lift_check_flags_a_pumpkin_closing_past_the_limit(monkeypatch):
+    arm = type("A", (), {"grip_closed": 1900, "grip_open": 2700})()
+    monkeypatch.setattr(scan, "normalized_gripper_value", lambda _a: 0.15)
+    monkeypatch.setitem(scan._grip, "held", 2169)
+    arm.bus = GripBus(2169 - 20)              # settled a little: keep carrying
+    scan.check_grip_after_lift(arm)
+    arm.bus = GripBus(2169 - scan.GRASP_LIFT_LOST_TICKS)
+    with pytest.raises(scan.GraspLost):
+        scan.check_grip_after_lift(arm)
+
+
+def test_slip_mark_turns_the_rest_of_the_carry_slow(monkeypatch):
+    loads = []
+    arm = type("A", (), {"load": "held"})()
+    monkeypatch.setattr(deposit.v2, "set_motion_load",
+                        lambda a, name: loads.append(name) or setattr(a, "load", name))
+    monkeypatch.setitem(scan._grip, "slipped", False)
+    assert not deposit.slow_down_if_slipped(arm) and loads == []
+    monkeypatch.setitem(scan._grip, "slipped", True)
+    assert deposit.slow_down_if_slipped(arm) and deposit.slow_down_if_slipped(arm)
+    assert loads == ["held_slow"]             # switched once

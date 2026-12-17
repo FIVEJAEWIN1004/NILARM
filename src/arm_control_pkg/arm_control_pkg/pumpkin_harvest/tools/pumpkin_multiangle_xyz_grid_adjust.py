@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Calibrate and grasp-verify nine screen-position XYZ samples at one angle."""
+"""Calibrate and grasp-verify screen-position XYZ samples at one angle on a
+base.SCREEN_GRID_SIZE x SCREEN_GRID_SIZE grid (5x5 = 25 cells; was 3x3)."""
 
 from __future__ import annotations
 
@@ -57,7 +58,7 @@ def completed_slots(angle: int) -> list[int]:
             slot = int(item.get("grid_slot"))
         except (TypeError, ValueError):
             continue
-        if 1 <= slot <= 9:
+        if slot in common.grid_slot_ids():
             slots.add(slot)
     return sorted(slots)
 
@@ -127,13 +128,13 @@ def calibrate_one_sample(
     grid_slot, grid_label = common.grid_slot_for_pixel(
         selected, calibration["image_points"]
     )
-    print(f"선택 위치: {grid_slot}번 ({grid_label})")
+    print(f"선택 위치: {common.cell_number(grid_slot)}번 ({grid_label})")
     if (
         recalibrate_only_slots is not None
         and grid_slot not in recalibrate_only_slots
     ):
         print(
-            f"{grid_slot}번은 기존 저장 칸이 아니므로 재보정하지 않습니다. "
+            f"{common.cell_number(grid_slot)}번은 기존 저장 칸이 아니므로 재보정하지 않습니다. "
             "저장된 칸을 선택하세요."
         )
         return False, False
@@ -171,7 +172,7 @@ def calibrate_one_sample(
     except (ValueError, RuntimeError) as error:
         # Nothing has moved: still at the view. A cell the arm cannot reach
         # (e.g. the image edge past joint1's limit at -130) is skipped.
-        print(f"[도달 불가] {grid_slot}번 ({grid_label}): {error}")
+        print(f"[도달 불가] {common.cell_number(grid_slot)}번 ({grid_label}): {error}")
         print("이 칸은 건너뜁니다. 화면 안쪽의 다른 칸을 선택하세요.")
         return False, False
     multi.print_plan(
@@ -212,7 +213,7 @@ def calibrate_one_sample(
         )
         grasp_joints = arm.check_limits(grasp_joints, prealign_joints)
     except (ValueError, RuntimeError) as error:
-        print(f"[도달 불가] {grid_slot}번 파지 자세: {error}")
+        print(f"[도달 불가] {common.cell_number(grid_slot)}번 파지 자세: {error}")
         print("스캔 자세로 돌아갑니다. 다른 칸을 선택하세요.")
         arm.move_joints(
             view_joints,
@@ -264,10 +265,11 @@ def calibrate_one_sample(
                 multi.rotate_xy(total_local, measured_offset_deg),
                 current_z_offset,
                 grid_slot,
+                calibration["image_points"],
             )
             print(
-                f"{grid_slot}번 ({grid_label}) 저장 완료: "
-                f"총 {record['sample_count']}/9점"
+                f"{common.cell_number(grid_slot)}번 ({grid_label}) 저장 완료: "
+                f"표본 {record['sample_count']}개 (격자 {common.GRID_SIZE ** 2}칸)"
             )
             saved = True
             break
@@ -362,8 +364,8 @@ def verify_saved_grid(
     view_joints,
 ):
     """Grasp, lift 30 mm, replace and release one verification pumpkin."""
-    print("\n========== 9점 XYZ 실제 파지 검증 ==========")
-    print("9점 사이를 포함해 검증하고 싶은 화면 위치에 호박을 놓으세요.")
+    print("\n========== 격자 XYZ 실제 파지 검증 ==========")
+    print("격자 칸 사이를 포함해 검증하고 싶은 화면 위치에 호박을 놓으세요.")
     selected = select_one(model, calibration)
     if selected is None:
         return False, True
@@ -376,7 +378,7 @@ def verify_saved_grid(
         existing_residuals,
     )
     if not target["used_spatial_xyz_residual"]:
-        raise RuntimeError("9점 위치별 XYZ 보정이 적용되지 않아 검증을 중단합니다.")
+        raise RuntimeError("격자 위치별 XYZ 보정이 적용되지 않아 검증을 중단합니다.")
 
     world_xy = target["world_target_xy"].copy()
     z_offset = float(target["resolved_grasp_z_residual_m"])
@@ -426,7 +428,7 @@ def verify_saved_grid(
         ),
     )
     print("검증 물체가 확인되어 자동 파지를 시작합니다.")
-    print("[검증] 저장된 9점 XYZ 보간 위치로 이동합니다.")
+    print("[검증] 저장된 격자 XYZ 보간 위치로 이동합니다.")
     arm.move_joints(
         grasp_joints,
         duration=common.calibration_duration(
@@ -506,11 +508,13 @@ def main():
         while True:
             recalibrate_only_slots = None
             done = completed_slots(angle_key)
-            missing = [slot for slot in range(1, 10) if slot not in done]
-            print(f"\n{angle_key:+d}도 저장 완료: {done or '없음'}")
-            print(f"남은 칸: {missing or '없음'}")
+            missing = [slot for slot in common.grid_slot_ids() if slot not in done]
+            print(f"\n{angle_key:+d}도 저장 완료: "
+                  f"{[common.cell_number(s) for s in done] or '없음'}")
+            print(f"남은 칸: {[common.cell_number(s) for s in missing] or '없음'}")
             if not missing:
-                print("이 각도의 9점 XYZ 보정이 모두 완료됐습니다.")
+                print(f"이 각도의 {common.GRID_SIZE}x{common.GRID_SIZE} XYZ 보정이 "
+                      "모두 완료됐습니다.")
                 command = input(
                     "검증은 V, 원하는 칸 재보정은 R, 종료는 Q: "
                 ).strip().upper()
@@ -536,8 +540,8 @@ def main():
                     if command in {"R", "RECALIBRATE"}:
                         recalibrate_only_slots = set(done)
                         print(
-                            f"재보정 가능 칸: {done}. "
-                            f"미저장 칸 {missing}은 건너뜁니다."
+                            f"재보정 가능 칸: {[common.cell_number(s) for s in done]}. "
+                            f"미저장 칸 {[common.cell_number(s) for s in missing]}은 건너뜁니다."
                         )
                     if command in {"D", "DONE"}:
                         print(
@@ -607,7 +611,7 @@ def main():
         )
         at_view = False
         at_central = True
-        print("9점 보정 세션을 마치고 중앙 자세로 복귀했습니다.")
+        print("격자 보정 세션을 마치고 중앙 자세로 복귀했습니다.")
     except KeyboardInterrupt:
         at_view = False
         at_central = False

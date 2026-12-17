@@ -24,11 +24,14 @@ WINDOW_NAME = "Pumpkin HSV check - ORANGE harvest / Q quit / S save"
 # OpenCV HSV ranges: H=0..179, S=0..255, V=0..255.
 # These are deliberately separated so ambiguous pixels become UNKNOWN.
 ORANGE_HSV_LOW = np.asarray([0, 80, 45], dtype=np.uint8)
-ORANGE_HSV_HIGH = np.asarray([28, 255, 255], dtype=np.uint8)
+# Field 2026-11-07 (-130/-100 views): green pumpkins read H 26-33 (yellowish
+# light) and were ORANGE with the old 0-28 / 32+ split; ripe ones read
+# H 173-179 and 0-4. Orange now ends at 20, green starts at 22.
+ORANGE_HSV_HIGH = np.asarray([20, 255, 255], dtype=np.uint8)
 # Red-orange can wrap to the top end of OpenCV's 0..179 hue scale.
 ORANGE_WRAP_HSV_LOW = np.asarray([170, 80, 45], dtype=np.uint8)
 ORANGE_WRAP_HSV_HIGH = np.asarray([179, 255, 255], dtype=np.uint8)
-GREEN_HSV_LOW = np.asarray([32, 55, 35], dtype=np.uint8)
+GREEN_HSV_LOW = np.asarray([22, 55, 35], dtype=np.uint8)
 GREEN_HSV_HIGH = np.asarray([95, 255, 255], dtype=np.uint8)
 
 # Remove box edges/background and the upper stem area before colour analysis.

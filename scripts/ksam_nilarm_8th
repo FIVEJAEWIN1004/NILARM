@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# PINKY: 8th KSAM match command (`ksam_nilarm_8th`, linked by setup_pinky.sh).
+# The ksam_nilarm_7th flow unchanged (Pinky departs first, then the arm), but
+# the laptop /harvest server runs harvest_version 8 (harvest_8th: ripe
+# pumpkins -> bin, green ones -> defect bin).
+#   ksam_nilarm_8th [competition.launch.py args]
+#   ksam_nilarm_8th --warmup   (= ksam_nilarm_ready: laptop server only, no arm motion)
+export NILARM_HARVEST_VERSION=8 NILARM_KSAM_NAME=ksam_nilarm_8th
+exec "$(dirname "$(readlink -f "$0")")/ksam_nilarm_7th" "$@"

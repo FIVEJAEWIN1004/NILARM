@@ -21,6 +21,53 @@ MAX_JOINT_ACCEL_DPS2 = 215.0
 DEFAULT_JOINT_SPEED_DPS = MAX_JOINT_SPEED_DPS
 DEFAULT_JOINT_ACCEL_DPS2 = MAX_JOINT_ACCEL_DPS2
 
+# ZV input shaper for the trapezoid moves (residual arm-tip vibration,
+# 2026-11-07): the command is split into two copies, the second delayed by
+# half the damped vibration period, so the two excitations cancel. None =
+# off. Measure the frequency / damping ratio with
+# tools.arm_vibration_measure. Each move gets ~half a period longer.
+# Measured 2026-11-07 (vibration_20261107_235751.csv, joint1 swing on the
+# "transit" profile): 5.8 Hz, damping 0.11; with the shaper the residual
+# swing went 1.84 -> 0.26 deg (camera 3.16 -> 0.87 px), overshoot ~1.6 -> 0.
+# Adds ~0.09 s per trapezoid move.
+SHAPER_FREQ_HZ = 5.8
+SHAPER_DAMPING = 0.11
+# The ringing it cancels is joint1's swing: a move turning joint1 less than
+# this (lift, descent, drop, hover return) runs unshaped and skips its
+# ~0.09 s (2026-11-09; 0 = shape every move as before).
+SHAPER_MIN_JOINT1_DEG = 20.0
+
+
+def zv_shaper(freq_hz: float, damping: float) -> tuple[float, float, float]:
+    """(A1, A2, delay s) of the zero-vibration shaper for one mode."""
+    damping = min(max(float(damping), 0.0), 0.9)
+    k = math.exp(-damping * math.pi / math.sqrt(1.0 - damping * damping))
+    damped_hz = float(freq_hz) * math.sqrt(1.0 - damping * damping)
+    return 1.0 / (1.0 + k), k / (1.0 + k), 0.5 / damped_hz
+
+
+def zv_shape(start, points, hz, freq_hz=None, damping=None):
+    """points (sampled at hz, starting after `start`) through the ZV shaper:
+    A1 * p(t) + A2 * p(t - delay), p = start before 0 and the last point
+    after the end. Convex weights: every joint stays within the original
+    path's speed / acceleration and ends exactly at the last point."""
+    freq_hz = SHAPER_FREQ_HZ if freq_hz is None else freq_hz
+    damping = SHAPER_DAMPING if damping is None else damping
+    points = [np.asarray(p, dtype=float) for p in points]
+    if not freq_hz or not points:
+        return points
+    a1, a2, delay = zv_shaper(freq_hz, damping)
+    shift = max(1, int(round(delay * hz)))
+    start = np.asarray(start, dtype=float)
+    end = points[-1]
+
+    def at(i):
+        return start if i < 0 else (points[i] if i < len(points) else end)
+
+    shaped = [a1 * at(i) + a2 * at(i - shift) for i in range(len(points) + shift)]
+    shaped[-1] = end
+    return shaped
+
 
 def set_profile_limits(speed_dps: float, accel_dps2: float) -> None:
     """Load phase (v4 LoadAwareOmxFollower): plan checks follow the servo
@@ -189,11 +236,15 @@ def move_joints_trapezoid(arm, target, speed_dps, accel_dps2,
         raise ValueError("사다리꼴 속도·가속도가 서보 한계를 넘습니다.")
     current = np.asarray(arm.joints(), dtype=float)
     target = arm.check_limits(target, current)
-    return stream(
-        trapezoid_path(current, target, speed_dps, accel_dps2, arm.hz),
-        arm._write,
-        arm.hz,
-    )
+    path = trapezoid_path(current, target, speed_dps, accel_dps2, arm.hz)
+    if SHAPER_FREQ_HZ and needs_shaping(current, target):
+        path = zv_shape(current, list(path), arm.hz)
+    return stream(path, arm._write, arm.hz)
+
+
+def needs_shaping(start, target) -> bool:
+    """The move turns joint1 at least SHAPER_MIN_JOINT1_DEG."""
+    return abs(math.degrees(float(target[0]) - float(start[0]))) >= SHAPER_MIN_JOINT1_DEG
 
 
 def move_joints_continuous(arm, segments, via_speed_caps_dps) -> int:

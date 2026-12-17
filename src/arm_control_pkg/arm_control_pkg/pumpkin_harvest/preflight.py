@@ -44,6 +44,18 @@ def check_calibration() -> list[str]:
     return [line("OK", "팔 캘리브레이션", f"9점·각도별 보정 정상 (화면 보정칸 {cells})")]
 
 
+def check_defect_bin() -> list[str]:
+    """8th KSAM (harvest_8th) defect bin; WARN only: the 7th run needs none."""
+    try:
+        from . import harvest_8th
+        harvest_8th.load_defect_bin_poses()
+    except Exception as error:  # noqa: BLE001 - report every failure
+        return [line("WARN", "불량 적재함 (8회)",
+                     f"{str(error).splitlines()[0]} -> "
+                     "pumpkin_new_bin_pose_teach --defect (ksam_nilarm_8th 수확 시작 시 실패)")]
+    return [line("OK", "불량 적재함 (8회)", "자세 파일 정상")]
+
+
 def check_model() -> list[str]:
     try:
         return [line("OK", "YOLO 모델", str(base.find_model_path()))]
@@ -93,7 +105,7 @@ def check_servos(bus_factory=DynamixelBus, port=omx_config.PORT) -> list[str]:
 
 
 def main() -> int:
-    lines = check_calibration() + check_model() + check_camera() + check_servos()
+    lines = check_calibration() + check_defect_bin() + check_model() + check_camera() + check_servos()
     print("\n".join(lines))
     return 1 if any(item.startswith("FAIL") for item in lines) else 0
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 import math
+from pathlib import Path
 import threading
 import time
 from typing import Callable
@@ -32,9 +33,10 @@ from . import pumpkin_orange_auto_grasp_validation as grasp
 
 # Competition scan views.  Keep ALLOWED_OFFSETS_DEG unchanged so calibration
 # and manual validation can still address every previously measured angle.
-# Right side (minus) -130 / -100 / -70 (was -140 / -110 / -80 / -50); the left
-# side (plus) is unchanged. Every view needs its per-angle XY calibration.
-SCAN_OFFSETS_DEG = (-130, -100, -70, 70, 100, 130)
+# Right side (minus) -130 / -100 / -60 (was -140 / -110 / -80 / -50, then
+# -70: it missed side pumpkins); the left side (plus) is unchanged. Every view
+# needs its per-angle XY calibration.
+SCAN_OFFSETS_DEG = (-130, -100, -60, 70, 100, 130)
 # v5/v4 replace this scan-only timing function without changing harvest
 # pre-alignment or folded transport rotation timing.
 scan_movement_duration = multi.movement_duration
@@ -91,8 +93,24 @@ def should_end_scan_early(
     return False
 
 
+# YOLO threshold for the scan only (the calibration tools keep base.CONFIDENCE
+# 0.70). 2026-11-10: a ripe pumpkin at +70 scored 0.54 and was dropped; the
+# saved views' false boxes scored <= 0.33. False pumpkins -> back up to 0.6.
+SCAN_CONFIDENCE = 0.50
+# 2026-11-10: a view's detection (YOLO + colour, ~0.3-0.5 s) runs in a worker
+# thread while the arm moves to and settles at the next view; only the raw
+# frames are taken at the view. False = capture and detect at the view.
+SCAN_OVERLAP_DETECTION = True
 SCAN_FRAME_COUNT = 5  # MIN_VIEW_HITS of them must agree
 SCAN_FLUSH_FRAMES = 4
+# Per-view frame count override {commanded offset deg: frames}.
+SCAN_FRAMES_BY_VIEW: dict[int, int] = {}
+# Diagnostics: each view's last annotated frame is saved here as <angle>.jpg
+# (overwritten every scan; None = off), and its dropped YOLO boxes are logged.
+SCAN_VIEW_DIR = next(
+    (parent / ".nilarm_logs" / "scan_views" for parent in Path(__file__).resolve().parents
+     if (parent / "src" / "arm_control_pkg").is_dir()), None)
+_view_rejects: list[str] = []
 CAMERA_REOPEN_ATTEMPTS = 5
 CAMERA_REOPEN_DELAY_SEC = 1.0
 CAMERA_RECOVERIES_PER_ANGLE = 2
@@ -187,6 +205,9 @@ class Detection:
     image_margin_px: float
     commanded_offset_deg: float
     measured_offset_deg: float
+    # Box width on the field plane (its left/right edges at its centre row
+    # through the same calibration); 0.0 = unknown.
+    diameter_m: float = 0.0
 
     @property
     def xy(self) -> np.ndarray:
@@ -255,12 +276,15 @@ class PumpkinCluster:
         return "UNKNOWN"
 
     def best_orange(self) -> Detection | None:
+        """The ORANGE view nearest the middle of its calibration box (the
+        deepest inside it); its XY/Z correction is used. 2026-11-10 (user):
+        was the highest orange ratio first."""
         candidates = [d for d in self.observations if d.label == "ORANGE"]
         if not candidates:
             return None
         return max(
             candidates,
-            key=lambda d: (d.orange_ratio, d.image_margin_px, d.confidence),
+            key=lambda d: (d.image_margin_px, d.orange_ratio, d.confidence),
         )
 
 
@@ -309,7 +333,10 @@ DIRECT_READY_TO_FIRST_VIEW = True
 # too and go straight to the first scan view (both are folded poses). Any
 # other start pose still passes READY first.
 DIRECT_FOLDED_TO_FIRST_VIEW = True
-FOLDED_START_TOLERANCE_DEG = 5.0
+# 2026-11-10: 5 -> 15. At 5 the direct start never ran (0 times in the log):
+# the parked arm, torque off between runs, sits a few degrees off FOLDED, so
+# every run took the READY detour (~0.5 s). [접힘 시작] logs the real error.
+FOLDED_START_TOLERANCE_DEG = 15.0
 
 
 def scan_view_joints(camera_joints, base_joint1_deg, commanded_deg):
@@ -325,17 +352,23 @@ def scan_view_joints(camera_joints, base_joint1_deg, commanded_deg):
 def starts_folded(arm) -> bool:
     error = np.degrees(np.asarray(arm.joints(), dtype=float)
                        - np.asarray(omx_robot.FOLDED, dtype=float))
-    return bool(np.max(np.abs(error)) <= FOLDED_START_TOLERANCE_DEG)
+    folded = bool(np.max(np.abs(error)) <= FOLDED_START_TOLERANCE_DEG)
+    print(f"[접힘 시작] FOLDED와 차이 {np.round(error, 1)}도 -> "
+          + ("첫 스캔 각도로 바로" if folded
+             else f"READY 경유 (기준 {FOLDED_START_TOLERANCE_DEG:.0f}도)"))
+    return folded
 
 
 # Grasp miss: the current-limited close found nothing (the gripper shut to
 # GRASP_MISS_MAX_OPENING or less; holding a pumpkin it stops near 0.16).
 # harvest_one then opens, rises to +80 mm and returns GRASP_MISSED; the arm
-# re-scans the side that saw it (plus or minus views) and retries it once
-# when a ripe pumpkin is still within GRASP_RETRY_MATCH_DISTANCE_M of it.
+# re-scans the side that saw it (plus or minus views) and retries it once on
+# the ripe pumpkin nearest its old spot within GRASP_RETRY_MATCH_DISTANCE_M,
+# skipping any still waiting in the queue (within DUPLICATE_DISTANCE_M of
+# one): a pumpkin bumped well away (was 5 cm) is still found and retried.
 GRASP_RETRY_ON_MISS = True
 GRASP_MISS_MAX_OPENING = 0.06
-GRASP_RETRY_MATCH_DISTANCE_M = 0.05
+GRASP_RETRY_MATCH_DISTANCE_M = 0.30
 GRASP_MISSED = object()  # harvest_one result: nothing in the gripper
 
 
@@ -350,20 +383,163 @@ def grasp_missed(arm) -> bool:
     return opening <= GRASP_MISS_MAX_OPENING
 
 
+# Force-hold grasp (Robotiq 2F / OnRobot RG / Franka Hand style): the gripper
+# (current-based position mode) keeps its goal at fully closed, so it keeps
+# squeezing the pumpkin at GRASP_HOLD_CURRENT_MA all the way to the bin.
+# stall_guard=True moved the goal onto the contact point instead = almost no
+# grip force, so the pumpkin slipped (and only sometimes: the 0.4 s close
+# often ended before contact, leaving the guard unarmed).
+GRASP_HOLD_CURRENT_MA = 600       # XL330 Goal Current [mA]; <= Current Limit 600
+# Robotiq "object detected": lift only once the squeeze has built up (current
+# >= this share of the hold current) or the fingers shut (miss), at most
+# GRASP_SETTLE_TIMEOUT_SEC after the close trajectory ends.
+GRASP_SETTLE_CURRENT_RATIO = 0.8
+GRASP_SETTLE_TIMEOUT_SEC = 0.3
+# Slip watch while carrying (read-only): the squeezing fingers follow a
+# slipping pumpkin inwards, so closing further than this from the settled
+# width is logged as slip; the watch ends when the gripper opens to release.
+GRASP_SLIP_WARN_TICKS = 30
+GRASP_WATCH_PERIOD_SEC = 0.1
+GRASP_WATCH_MAX_SEC = 40.0
+# 2026-11-09 (Robotiq-style loss check / slip reflex):
+# - right after the +40 mm lift the width is read once: closed this much
+#   past the settled width (or down to GRASP_MISS_MAX_OPENING) = the pumpkin
+#   is slipping out -> GraspLost: it is put back down and the missed-grasp
+#   retry runs (re-scan, grasp again) before the carry swings it away.
+#   Holding ~1300 ticks per unit width; carry slips seen 30-167 ticks.
+# - the watch thread marks a slip of GRASP_SLIP_WARN_TICKS (grip_slipped());
+#   the carry's remaining moves then run on the gentle "held_slow" load.
+GRASP_LIFT_LOST_TICKS = 80
+_grip = {"generation": 0, "held": None, "slipped": False}
+
+
+class GraspLost(RuntimeError):
+    """The pumpkin slipped out during the lift (see GRASP_LIFT_LOST_TICKS)."""
+
+
+def grip_slipped() -> bool:
+    return bool(_grip["slipped"])
+
+
+def _slip_ticks(arm, held) -> int:
+    closing = 1 if arm.grip_closed < arm.grip_open else -1  # ticks fall
+    return (held - _gripper_read(arm, omx_robot.ct.PRESENT_POSITION)) * closing
+
+
+def check_grip_after_lift(arm) -> None:
+    """Raise GraspLost if the lift pulled the pumpkin out of the fingers."""
+    held = _grip["held"]
+    if held is None or getattr(arm, "bus", None) is None:  # test doubles
+        return
+    slip = _slip_ticks(arm, held)
+    opening = normalized_gripper_value(arm)
+    print(f"[리프트 확인] 집은 뒤 {slip:+d} tick, 폭 {opening:.3f}")
+    if slip >= GRASP_LIFT_LOST_TICKS or opening <= GRASP_MISS_MAX_OPENING:
+        raise GraspLost(f"리프트 중 {slip} tick 더 닫힘 (폭 {opening:.3f})")
+
+
+def _gripper_read(arm, item) -> int:
+    return int(arm.bus.read(omx_robot.GRIPPER_ID, item))
+
+
+def force_grasp(arm, duration: float) -> None:
+    """Close and keep squeezing; returns once the grip has settled."""
+    _grip["generation"] += 1  # an older watch thread stops marking slip
+    _grip.update(held=None, slipped=False)
+    bus = getattr(arm, "bus", None)
+    if bus is not None:
+        bus.write(omx_robot.GRIPPER_ID, omx_robot.ct.GOAL_CURRENT,
+                  int(GRASP_HOLD_CURRENT_MA))
+    arm.close_gripper(duration=duration, stall_guard=False, wait=True)
+    if bus is None:  # test doubles
+        return
+    need = GRASP_SETTLE_CURRENT_RATIO * GRASP_HOLD_CURRENT_MA
+    deadline = time.monotonic() + GRASP_SETTLE_TIMEOUT_SEC
+    while True:
+        current = abs(_gripper_read(arm, omx_robot.ct.PRESENT_CURRENT))
+        if (current >= need or normalized_gripper_value(arm)
+                <= GRASP_MISS_MAX_OPENING or time.monotonic() >= deadline):
+            break
+        time.sleep(0.01)
+    opening = normalized_gripper_value(arm)
+    print(f"[집기] 쥐는 전류 {current} mA (목표 {GRASP_HOLD_CURRENT_MA} mA), "
+          f"폭 {opening:.3f} (tick {_gripper_read(arm, omx_robot.ct.PRESENT_POSITION)}, "
+          f"실패 기준 <= {GRASP_MISS_MAX_OPENING:.3f})")
+    if opening > GRASP_MISS_MAX_OPENING:
+        _grip["held"] = _gripper_read(arm, omx_robot.ct.PRESENT_POSITION)
+        threading.Thread(target=_watch_slip, args=(arm, _grip["generation"]),
+                         daemon=True).start()
+
+
+def _watch_slip(arm, generation) -> None:
+    """Log slip while the pumpkin is carried and mark it (grip_slipped).
+    Read-only on the bus: never writes the gripper, so it cannot race the
+    release; the carry itself reacts to the mark."""
+    try:
+        held = _grip["held"]
+        worst = 0
+        end = time.monotonic() + GRASP_WATCH_MAX_SEC
+        while time.monotonic() < end and _grip["generation"] == generation:
+            time.sleep(GRASP_WATCH_PERIOD_SEC)
+            slip = _slip_ticks(arm, held)
+            if slip < -100:  # opening: released
+                break
+            if slip >= GRASP_SLIP_WARN_TICKS and _grip["generation"] == generation:
+                _grip["slipped"] = True
+            if slip >= GRASP_SLIP_WARN_TICKS and slip > worst + 10:
+                worst = slip
+                print(f"[미끄러짐] 들고 가는 중 그리퍼가 {slip} tick 더 "
+                      "닫혔습니다 (호박이 미끄러짐).")
+    except Exception as error:  # watch only; never stop the harvest
+        print(f"[미끄러짐 감시 중단] {error}")
+
+
 def rescan_offsets(seen_deg):
     """The scan views on the side that saw the pumpkin (plus: 70/100/130,
-    minus: -130/-100/-70), from the end nearer to seen_deg."""
+    minus: -130/-100/-60), from the end nearer to seen_deg."""
     side = [a for a in SCAN_OFFSETS_DEG if (a > 0) == (seen_deg > 0)]
     if abs(side[-1] - seen_deg) < abs(side[0] - seen_deg):
         side.reverse()
     return side
 
 
-def nearest_ripe_cluster(clusters, x, y, max_distance_m):
-    """The ripe (ORANGE) cluster nearest (x, y) within max_distance_m."""
+# A missed grasp's re-scan (2026-11-09): what it finds that matches no
+# pumpkin of the first scan (or an earlier extra) within this distance is an
+# extra target (missed by the first scan, or knocked loose) and is loaded
+# too. Spots already loaded count as known: a pumpkin seen there again is a
+# ghost, never a second grasp. Smaller than DUPLICATE_DISTANCE_M: a pumpkin
+# touching another sits ~45-50 mm from it.
+RESCAN_EXTRA_MATCH_M = 0.040
+
+
+def rescan_extras(found, expected):
+    """The ripe clusters in `found` matching nobody in `expected`."""
+    return [c for c in found
+            if c.label() == "ORANGE" and c.best_orange() is not None
+            and not any(math.hypot(c.x - e.x, c.y - e.y) <= RESCAN_EXTRA_MATCH_M
+                        for e in expected)]
+
+
+def insert_rescan_extras(targets, position, extras) -> None:
+    """Ripe extras before the first GREEN target still ahead (8th: ripe ones
+    first), green ones at the end."""
+    ahead = range(position + 1, len(targets))
+    first_green = next((i for i in ahead if targets[i].label() == "GREEN"),
+                       len(targets))
+    ripe = [c for c in extras if c.label() != "GREEN"]
+    targets[first_green:first_green] = ripe
+    targets.extend(c for c in extras if c.label() == "GREEN")
+
+
+def nearest_ripe_cluster(clusters, x, y, max_distance_m, pending=()):
+    """The ripe (ORANGE) cluster nearest (x, y) within max_distance_m that is
+    not one of `pending` (another target still to harvest)."""
     best, best_distance = None, float(max_distance_m)
     for cluster in clusters:
         if cluster.label() != "ORANGE" or cluster.best_orange() is None:
+            continue
+        if any(math.hypot(cluster.x - other.x, cluster.y - other.y)
+               <= DUPLICATE_DISTANCE_M for other in pending):
             continue
         distance = math.hypot(cluster.x - x, cluster.y - y)
         if distance <= best_distance:
@@ -475,7 +651,7 @@ def detect_frame(
     _, pumpkin_boxes = yolo_detector.detect_pumpkin_boxes(
         model,
         frame,
-        confidence=base.CONFIDENCE,
+        confidence=SCAN_CONFIDENCE,
         image_size=base.YOLO_IMAGE_SIZE,
         target_names=base.TARGET_CLASS_NAMES,
     )
@@ -493,7 +669,7 @@ def detect_frame(
         )
         u = (float(xyxy[0]) + float(xyxy[2])) / 2.0
         v = (float(xyxy[1]) + float(xyxy[3])) / 2.0
-        inside, margin_px = base.inside_hull((u, v), calibration["image_points"])
+        _inside, margin_px = base.inside_hull((u, v), calibration["image_points"])
         colour = hsv_filter.classify_pumpkin_hsv(frame, xyxy)
         label = colour["label"]
         draw_colour = hsv_filter.label_color(label)
@@ -509,7 +685,8 @@ def detect_frame(
             2,
             cv2.LINE_AA,
         )
-        if not inside:
+        if margin_px < -multi.HULL_EXPAND_PX:
+            _view_rejects.append(f"({u:.0f},{v:.0f}) 9점 영역 밖 {-margin_px:.0f}px")
             continue
         try:
             target = multi.build_rotated_target(
@@ -519,7 +696,8 @@ def detect_frame(
                 measured_offset_deg,
                 angle_residuals,
             )
-        except (ValueError, RuntimeError):
+        except (ValueError, RuntimeError) as error:
+            _view_rejects.append(f"({u:.0f},{v:.0f}) {error}")
             cv2.putText(
                 display,
                 "OUTSIDE CALIBRATION",
@@ -531,9 +709,18 @@ def detect_frame(
                 cv2.LINE_AA,
             )
             continue
+        try:
+            edges = [np.asarray(multi.build_rotated_target(
+                calibration, (edge_u, v), commanded_offset_deg,
+                measured_offset_deg, angle_residuals)["world_target_xy"], dtype=float)
+                for edge_u in (float(xyxy[0]), float(xyxy[2]))]
+            diameter_m = float(np.hypot(*(edges[1] - edges[0])))
+        except (ValueError, RuntimeError):  # an edge outside the calibration
+            diameter_m = 0.0
         detections.append(
             Detection(
                 target=target,
+                diameter_m=diameter_m,
                 label=label,
                 orange_ratio=float(colour["orange_ratio"]),
                 green_ratio=float(colour["green_ratio"]),
@@ -546,21 +733,16 @@ def detect_frame(
     return display, detections
 
 
-def observe_angle(
-    model,
-    cap,
-    calibration,
-    angle_residuals,
-    commanded_offset_deg,
-    measured_offset_deg,
-):
-    """Observe one angle, reopening a renumbered Innomaker camera if needed."""
-    tracks: list[ViewTrack] = []
+def capture_angle(cap, commanded_offset_deg):
+    """The raw frames of one view, reopening a renumbered Innomaker camera
+    if needed: (frames, cap)."""
     for _ in range(SCAN_FLUSH_FRAMES):
         cap.read()
-    frame_index = 0
+    frames = []
     recovery_count = 0
-    while frame_index < SCAN_FRAME_COUNT:
+    frame_count = SCAN_FRAMES_BY_VIEW.get(
+        int(round(commanded_offset_deg)), SCAN_FRAME_COUNT)
+    while len(frames) < frame_count:
         ok, frame = cap.read()
         if not ok or frame is None:
             if recovery_count >= CAMERA_RECOVERIES_PER_ANGLE:
@@ -571,11 +753,22 @@ def observe_angle(
             cap = reopen_arm_camera(cap, recovery_count)
             # A reconnect starts a fresh observation window so hits from
             # different device sessions are never mixed.
-            tracks.clear()
-            frame_index = 0
+            frames.clear()
             for _ in range(SCAN_FLUSH_FRAMES):
                 cap.read()
             continue
+        frames.append(frame)
+    return frames, cap
+
+
+def detect_angle(model, frames, calibration, angle_residuals,
+                 commanded_offset_deg, measured_offset_deg):
+    """YOLO + colour on one view's frames: (tracks, last display frame).
+    No GUI calls: it may run in a worker thread (SCAN_OVERLAP_DETECTION)."""
+    tracks: list[ViewTrack] = []
+    _view_rejects.clear()
+    display = None
+    for index, frame in enumerate(frames):
         display, detections = detect_frame(
             model,
             frame,
@@ -589,7 +782,7 @@ def observe_angle(
         cv2.putText(
             display,
             f"AUTO SCAN {commanded_offset_deg:+.0f} deg "
-            f"{frame_index + 1}/{SCAN_FRAME_COUNT}",
+            f"{index + 1}/{len(frames)}",
             (12, 28),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.62,
@@ -597,22 +790,68 @@ def observe_angle(
             2,
             cv2.LINE_AA,
         )
-        cv2.putText(
-            display,
-            "Q: cancel automatic scan",
-            (12, display.shape[0] - 14),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.50,
-            (0, 0, 255),
-            2,
-            cv2.LINE_AA,
-        )
-        cv2.imshow("Pumpkin full auto scan", display)
-        key = cv2.waitKey(1) & 0xFF
-        if key in (ord("q"), ord("Q"), 27):
-            raise ScanCancelled
-        frame_index += 1
-    return [track for track in tracks if track.hits >= MIN_VIEW_HITS], cap
+    report_view(commanded_offset_deg, display, tracks, len(frames))
+    return [track for track in tracks if track.hits >= MIN_VIEW_HITS], display
+
+
+def show_scan_display(display) -> None:
+    """The view's last frame in the scan window; Q / Esc cancels the scan."""
+    if display is None:
+        return
+    cv2.putText(
+        display,
+        "Q: cancel automatic scan",
+        (12, display.shape[0] - 14),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.50,
+        (0, 0, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.imshow("Pumpkin full auto scan", display)
+    key = cv2.waitKey(1) & 0xFF
+    if key in (ord("q"), ord("Q"), 27):
+        raise ScanCancelled
+
+
+def observe_angle(
+    model,
+    cap,
+    calibration,
+    angle_residuals,
+    commanded_offset_deg,
+    measured_offset_deg,
+):
+    """Observe one angle (capture, then detect): (tracks, cap)."""
+    frames, cap = capture_angle(cap, commanded_offset_deg)
+    tracks, display = detect_angle(
+        model, frames, calibration, angle_residuals,
+        commanded_offset_deg, measured_offset_deg)
+    show_scan_display(display)
+    return tracks, cap
+
+
+_observe_angle = observe_angle  # tests replace observe_angle: then no overlap
+
+
+def report_view(commanded_offset_deg, display, tracks, frame_count) -> None:
+    """Log what this view dropped (and save its last frame) so a missed
+    pumpkin can be told apart: never detected / outside the calibration /
+    seen too few times."""
+    angle = int(round(commanded_offset_deg))
+    for reason, count in Counter(_view_rejects).most_common(6):
+        print(f"[{angle:+d}도 버림] {reason} x{count}")
+    for track in tracks:
+        if track.hits < MIN_VIEW_HITS:
+            print(f"[{angle:+d}도 미달] XY=({track.x:+.4f}, {track.y:+.4f}) m "
+                  f"{track.hits}/{frame_count}프레임 (기준 {MIN_VIEW_HITS})")
+    if SCAN_VIEW_DIR is None or display is None:
+        return
+    try:
+        SCAN_VIEW_DIR.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(SCAN_VIEW_DIR / f"{angle:+d}.jpg"), display)
+    except (OSError, cv2.error) as error:
+        print(f"[스캔 화면 저장 실패] {error}")
 
 
 def reopen_arm_camera(cap, recovery_count: int):
@@ -721,11 +960,7 @@ def harvest_one(
         arm.move_joints(joints_stages[index], duration=grasp.LOWER_MOVE_DURATION_SEC)
         current_stage = index
 
-    arm.close_gripper(
-        duration=grasp.GRIPPER_CLOSE_DURATION_SEC,
-        stall_guard=True,
-        wait=True,
-    )
+    force_grasp(arm, grasp.GRIPPER_CLOSE_DURATION_SEC)
     arm.move_joints(joints_stages[2], duration=grasp.LIFT_STEP_DURATION_SEC)
     current_stage = 2
     arm.move_joints(joints_stages[1], duration=grasp.LIFT_STEP_DURATION_SEC)
@@ -757,6 +992,55 @@ def harvest_one(
     )
     print("원위치 복귀 및 시작 시 기본 그리퍼 폭 복원 완료.")
     return True
+
+
+# Server warm start (2026-11-09): the YOLO model (loaded + first inference),
+# the arm camera and the OMX connection are made at server start (the
+# ksam_nilarm_ready check), so the next run (Pinky's pre-scan) moves at once
+# (~1.9 s saved). The run takes them; later runs open their own. Failure
+# here: the run simply opens them itself as before.
+_warm: dict = {}
+_warm_lock = threading.Lock()
+
+
+def warm_start() -> None:
+    with _warm_lock:
+        try:
+            model = YOLO(str(base.find_model_path()))
+            base.validate_model(model)
+            warm_up_detector(model)
+            _warm["model"] = model
+            _warm["cap"] = base.open_camera()
+            _warm["arm"] = OmxFollower().connect()
+            print("[미리 준비] YOLO 모델·팔 카메라·OMX 연결 완료")
+        except Exception as error:
+            print(f"[미리 준비 생략] 수확 시작 때 다시 엽니다: {error}")
+
+
+def take_warm_arm():
+    """The warm OMX connection if it still answers (else None)."""
+    arm = _warm.pop("arm", None)
+    if arm is None:
+        return None
+    try:
+        arm.joints()  # still powered and answering
+        if hasattr(arm, "set_load"):  # profile again (servo RAM may be reset)
+            arm.load = None
+            arm.set_load("empty")
+        return arm
+    except Exception as error:
+        print(f"[미리 연결 무효] 다시 연결합니다: {error}")
+        try:
+            arm.disconnect()
+        except Exception:
+            pass
+        return None
+
+
+# Called once every target is done (harvested or skipped), before the
+# cleanup park: v5 sends a departure signal the run still owes (the last
+# target was skipped, so no release sent it). None = nothing.
+on_targets_done = None
 
 
 def main(
@@ -799,17 +1083,21 @@ def main(
             raise ValueError(
                 "자동 수확에 필요한 각도별 XY 보정이 없습니다: " + formatted
             )
-        model_path = base.find_model_path()
-        print(f"YOLO 모델: {model_path}")
-        model = YOLO(str(model_path))
-        base.validate_model(model)
+        with _warm_lock:  # a warm start still running finishes first
+            model = _warm.pop("model", None)
+            warm_cap = _warm.pop("cap", None)
+        if model is None:
+            model_path = base.find_model_path()
+            print(f"YOLO 모델: {model_path}")
+            model = YOLO(str(model_path))
+            base.validate_model(model)
         timer.lap("보정 파일·YOLO 모델 로드")
 
         # The arm camera (~1.2 s) opens while the OMX connects and moves to
         # the camera pose: its first frame is needed only at the first view.
         def open_camera_async():
             try:
-                camera_box["cap"] = base.open_camera()
+                camera_box["cap"] = warm_cap or base.open_camera()
             except BaseException as error:  # re-raised before the first view
                 camera_box["error"] = error
 
@@ -824,8 +1112,10 @@ def main(
         raise_if_cancelled(cancel_callback)
         timer.reset()  # START_AUTO 입력 대기 시간은 빼고 잰다
 
-        print("OMX 로봇팔에 연결합니다.")
-        arm = OmxFollower().connect()
+        arm = take_warm_arm()
+        if arm is None:
+            print("OMX 로봇팔에 연결합니다.")
+            arm = OmxFollower().connect()
         timer.lap("OMX 연결")
         camera_joints = calibration["camera_joints"]
         base_joint1_deg = float(np.degrees(camera_joints[0]))
@@ -846,6 +1136,32 @@ def main(
         timer.lap("YOLO 워밍업 대기")
         clusters: list[PumpkinCluster] = []
         emit_feedback(feedback_callback, successes, "scanning")
+        overlap = SCAN_OVERLAP_DETECTION and observe_angle is _observe_angle
+        pending = None  # (commanded, worker, result box) of the last view
+
+        def finish_pending() -> bool:
+            """Join the previous view's detection; True = end the scan early."""
+            nonlocal pending
+            if pending is None:
+                return False
+            view, worker, box = pending
+            pending = None
+            worker.join()
+            if "error" in box:
+                raise box["error"]
+            view_tracks, display = box["result"]
+            show_scan_display(display)
+            print(f"{view:+d}도 안정 검출: {len(view_tracks)}개")
+            for track in view_tracks:
+                add_global_track(clusters, track)
+            return should_end_scan_early(clusters, target_count)
+
+        def detect_in_background(box, *args):
+            try:
+                box["result"] = detect_angle(*args)
+            except BaseException as error:  # re-raised by finish_pending
+                box["error"] = error
+
         for commanded in SCAN_OFFSETS_DEG:
             raise_if_cancelled(cancel_callback)
             view_joints = scan_view_joints(camera_joints, base_joint1_deg, commanded)
@@ -873,6 +1189,22 @@ def main(
             timer.lap(f"{commanded:+d}도 안정 대기")
             measured = np.asarray(arm.joints(), dtype=float)
             measured_offset = float(np.degrees(measured[0])) - base_joint1_deg
+            if overlap:
+                frames, cap = capture_angle(cap, float(commanded))
+                timer.lap(f"{commanded:+d}도 촬영")
+                end_early = finish_pending()  # the previous view, detected meanwhile
+                box: dict = {}
+                worker = threading.Thread(
+                    target=detect_in_background, name="scan_detect", daemon=True,
+                    args=(box, model, frames, calibration, angle_residuals,
+                          float(commanded), measured_offset))
+                worker.start()
+                pending = (commanded, worker, box)
+                raise_if_cancelled(cancel_callback)
+                if end_early:
+                    print("[적응형 스캔] 보수적 종료 조건을 충족해 남은 각도를 생략합니다.")
+                    break
+                continue
             tracks, cap = observe_angle(
                 model,
                 cap,
@@ -890,6 +1222,8 @@ def main(
                 print("[적응형 스캔] 보수적 종료 조건을 충족해 남은 각도를 생략합니다.")
                 break
 
+        finish_pending()  # the last view's detection
+        timer.lap("마지막 각도 검출 대기")
         print("\n전 범위 스캔 완료.")
         cap.release()
         cap = None
@@ -938,10 +1272,15 @@ def main(
             print(f"자동 집기 시작까지 {remaining}초")
             time.sleep(1.0)
 
-        def look_again(cluster):
-            """Re-scan the side (plus or minus views) that saw `cluster`: the
-            ripe cluster still there (new position), or None. Ends folded at
-            the last view of that side."""
+        field = list(clusters)  # every pumpkin seen (+ re-scan extras)
+        extra_found: list = []
+
+        def look_again(cluster, pending=()):
+            """Re-scan the side (plus or minus views) that saw `cluster`, from
+            the view that saw it: the ripe cluster still there (new position),
+            or None. Stops at the first view that finds it (2026-11-09: no
+            more views, straight to the grasp), else ends folded at the
+            side's last view."""
             seen = float(cluster.best_orange().commanded_offset_deg)
             views = [(angle, scan_view_joints(camera_joints, base_joint1_deg, angle))
                      for angle in rescan_offsets(seen)]
@@ -953,6 +1292,7 @@ def main(
             found = []
             previous = None
             look_cap = None
+            match = None
             try:
                 for angle, view in views:
                     raise_if_cancelled(cancel_callback)
@@ -968,22 +1308,37 @@ def main(
                         float(np.degrees(measured[0])) - base_joint1_deg)
                     for track in tracks:
                         add_global_track(found, track)
+                    match = nearest_ripe_cluster(
+                        found, cluster.x, cluster.y, GRASP_RETRY_MATCH_DISTANCE_M,
+                        pending)
+                    if match is not None:
+                        if angle != views[-1][0]:
+                            print(f"[재스캔] {angle:+d}도에서 찾음: 남은 각도는 "
+                                  "생략하고 바로 집습니다.")
+                        break
             finally:
                 if look_cap is not None:
                     look_cap.release()
                 cv2.destroyAllWindows()
-            match = nearest_ripe_cluster(
-                found, cluster.x, cluster.y, GRASP_RETRY_MATCH_DISTANCE_M)
             if match is None:
-                print("[재스캔] 같은 자리에서 익은 호박을 찾지 못했습니다.")
+                print(f"[재스캔] 원래 자리 {GRASP_RETRY_MATCH_DISTANCE_M * 100:.0f}cm "
+                      "안에서 남은 목표가 아닌 익은 호박을 찾지 못했습니다.")
             else:
                 print(f"[재스캔] 다시 찾음: XY=({match.x:+.4f}, {match.y:+.4f}) m "
                       f"(처음 {cluster.x:+.4f}, {cluster.y:+.4f})")
+            # The match counts as expected: a pumpkin pushed by the miss
+            # (> RESCAN_EXTRA_MATCH_M) is not an extra too (8th counted it as
+            # one more green, so defect_done never went out).
+            extra_found[:] = rescan_extras(
+                found, field + ([match] if match is not None else []))
+            for extra in extra_found:
+                print(f"[재스캔 추가] 남은 목록에 없던 {extra.label()} 호박 발견: "
+                      f"XY=({extra.x:+.4f}, {extra.y:+.4f}) m -> 수확 목록에 추가")
             return match
 
         harvest_total = (
             target_count if target_count is not None else len(ripe_clusters))
-        for cluster in ripe_clusters:
+        for position, cluster in enumerate(ripe_clusters):
             if target_count is not None and successes >= target_count:
                 break
             raise_if_cancelled(cancel_callback)
@@ -1003,7 +1358,13 @@ def main(
                 # Missed (gripper shut on nothing; arm open at +80 mm): look
                 # again and retry that pumpkin once.
                 raise_if_cancelled(cancel_callback)
-                retry = look_again(cluster)
+                retry = look_again(cluster, ripe_clusters[position + 1:])
+                if extra_found:
+                    insert_rescan_extras(ripe_clusters, position, extra_found)
+                    field.extend(extra_found)
+                    if target_count is None:
+                        harvest_total += len(extra_found)
+                    extra_found.clear()
                 harvested = False
                 if retry is not None:
                     raise_if_cancelled(cancel_callback)
@@ -1029,13 +1390,20 @@ def main(
             if harvested:
                 successes += 1
                 emit_feedback(feedback_callback, successes, "placing")
+            elif target_count is None:
+                # Skipped: one fewer in the run, so the real last pumpkin
+                # still gets is_last (index == total): the departure signal
+                # at its release and the fast last cleanup / park.
+                harvest_total -= 1
             raise_if_cancelled(cancel_callback)
         print(
             f"\n자동 집기 검증 완료: 주황 {len(ripe_clusters)}개 중 "
             f"{successes}개 성공"
         )
+        if on_targets_done is not None:  # before the cleanup park (finally)
+            on_targets_done(successes)
         completed = (
-            successes == detected_ripe_count
+            successes >= len(ripe_clusters)  # (+ re-scan extras)
             if target_count is None
             else successes >= target_count
         )

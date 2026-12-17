@@ -27,7 +27,7 @@ def test_camera_angle_moves_are_four_times_original_speed(monkeypatch):
 
 
 def test_calibration_angles_match_competition_scan(monkeypatch):
-    assert adjust.CALIBRATION_OFFSETS_DEG == (-130, -100, -70, 70, 100, 130)
+    assert adjust.CALIBRATION_OFFSETS_DEG == (-130, -100, -60, 70, 100, 130)
     answers = iter(["0", "-140", "70"])  # old right view -140: refused too
     monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
     assert adjust.ask_calibration_offset() == pytest.approx(70.0)
@@ -114,26 +114,53 @@ def test_grid_session_tracks_completed_slots(tmp_path, monkeypatch):
     path.write_text(
         '{"method":"per_angle_manual_world_jog_v1","angles":'
         '{"70":{"samples":[{"grid_slot":1},{"grid_slot":5},'
-        '{"grid_slot":9}]}}}',
+        '{"grid_slot":501},{"grid_slot":513},{"grid_slot":525}]}}}',
         encoding="utf-8",
     )
     monkeypatch.setattr(adjust.multi, "ANGLE_RESIDUAL_PATH", path)
-    assert grid_adjust.completed_slots(70) == [1, 5, 9]
+    # the 5x5 session counts its own cells; old 3x3 samples are not "done"
+    assert grid_adjust.completed_slots(70) == [501, 513, 525]
 
 
-def test_pixel_is_assigned_to_three_by_three_grid():
+def test_pixel_is_assigned_to_five_by_five_grid():
     image_points = np.asarray([
         [100.0, 50.0], [400.0, 50.0], [400.0, 350.0], [100.0, 350.0]
     ])
-    assert adjust.grid_slot_for_pixel((120.0, 70.0), image_points) == (
-        1, "왼쪽 위"
-    )
-    assert adjust.grid_slot_for_pixel((250.0, 200.0), image_points) == (
-        5, "화면 중앙"
-    )
-    assert adjust.grid_slot_for_pixel((390.0, 340.0), image_points) == (
-        9, "오른쪽 아래"
-    )
+    assert adjust.GRID_SIZE == 5
+    assert adjust.grid_slot_for_pixel((120.0, 70.0), image_points) == (501, "1행 1열")
+    assert adjust.grid_slot_for_pixel((250.0, 200.0), image_points) == (513, "3행 3열")
+    assert adjust.grid_slot_for_pixel((390.0, 340.0), image_points) == (525, "5행 5열")
+    assert adjust.cell_number(513) == 13
+    # the old 3x3 grid still maps the same way (its saved samples keep 1..9)
+    assert adjust.grid_slot_for_pixel((250.0, 200.0), image_points, size=3) == (
+        5, "화면 중앙")
+
+
+def test_a_5x5_sample_replaces_only_the_old_3x3_samples_in_its_cell(
+        tmp_path, monkeypatch):
+    image_points = np.asarray([[0.0, 0.0], [500.0, 0.0], [500.0, 500.0], [0.0, 500.0]])
+    old = lambda slot, uv: {"grid_slot": slot, "target_pixel_uv": uv,
+                            "measured_offset_deg": 70.0,
+                            "local_residual_m": [0.01, 0.0], "local_residual_mm": [10, 0],
+                            "world_residual_m": [0.01, 0.0], "world_residual_mm": [10, 0],
+                            "grasp_z_residual_m": 0.0, "grasp_z_residual_mm": 0.0}
+    path = tmp_path / "residual.json"
+    path.write_text(json.dumps({"method": "per_angle_manual_world_jog_v1", "angles": {
+        "70": {**old(5, [250.0, 250.0]),
+               "samples": [old(5, [250.0, 250.0]), old(1, [40.0, 40.0])]}}}))
+    monkeypatch.setattr(adjust.multi, "ANGLE_RESIDUAL_PATH", path)
+    record = adjust.save_residual(70, 70.0, (255.0, 245.0), np.zeros(2), np.zeros(2),
+                                  0.0, 513, image_points)
+    slots = sorted(int(s["grid_slot"]) for s in record["samples"])
+    assert slots == [1, 513]  # old centre (in cell 13) replaced, corner kept
+    loaded = adjust.multi.load_angle_spatial_samples(path)[70]
+    assert sorted(item["grid_slot"] for item in loaded) == [1, 513]
+
+
+def test_loader_accepts_grid_ids():
+    valid = adjust.multi.valid_grid_slot
+    assert valid(1) and valid(9) and valid(501) and valid(525)
+    assert not valid(10) and not valid(500) and not valid(526) and not valid(0)
 
 
 @pytest.mark.parametrize("duration", [0.0, -1.0])

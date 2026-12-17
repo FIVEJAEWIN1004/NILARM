@@ -10,10 +10,13 @@ import numpy as np
 
 
 ORANGE_HSV_LOW = np.asarray([0, 80, 45], dtype=np.uint8)
-ORANGE_HSV_HIGH = np.asarray([28, 255, 255], dtype=np.uint8)
+# Field 2026-11-07 (arm -130/-100 views): green pumpkins read H 26-33
+# (yellowish light) and became ORANGE with the old 0-28 / 32+ split; ripe
+# ones read H 173-179 and 0-4. Orange now ends at 20, green starts at 22.
+ORANGE_HSV_HIGH = np.asarray([20, 255, 255], dtype=np.uint8)
 ORANGE_WRAP_HSV_LOW = np.asarray([170, 80, 45], dtype=np.uint8)
 ORANGE_WRAP_HSV_HIGH = np.asarray([179, 255, 255], dtype=np.uint8)
-GREEN_HSV_LOW = np.asarray([32, 55, 35], dtype=np.uint8)
+GREEN_HSV_LOW = np.asarray([22, 55, 35], dtype=np.uint8)
 GREEN_HSV_HIGH = np.asarray([95, 255, 255], dtype=np.uint8)
 BODY_SIDE_CROP_FRACTION = 0.14
 BODY_TOP_CROP_FRACTION = 0.22

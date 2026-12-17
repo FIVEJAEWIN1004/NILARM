@@ -289,7 +289,7 @@ def test_scan_settle_lets_joints_2_to_5_ring_slowly_but_not_joint1(monkeypatch):
         return 0.3 * np.sin(2 * np.pi * i * 0.03 / 0.5)
     ring = [target + np.radians([0, 0, swing(i), 0, 0]) for i in range(60)]
     tolerances = speed.scan_settle_velocity_tolerances()
-    assert tolerances == (1.0, 3.0, 3.0, 3.0, 3.0)
+    assert tolerances == (2.5, 3.0, 3.0, 3.0, 3.0)  # joint1 1.0 -> 2.5 (2026-11-10)
     kwargs = dict(min_settle_sec=0.10, max_settle_sec=1.0,
                   position_tolerance_deg=1.0, stable_window_sec=0.10,
                   sample_period_sec=0.03, velocity_baseline_sec=0.15,
@@ -297,8 +297,8 @@ def test_scan_settle_lets_joints_2_to_5_ring_slowly_but_not_joint1(monkeypatch):
     assert harvest.wait_until_arm_settled(
         FeedbackArm(ring), target, velocity_tolerance_dps=tolerances, **kwargs)
     assert clock.now < 0.35
-    clock.now = 0.0  # the same ringing on joint1 (1 deg/s): waits it out
-    joint1 = [np.radians([swing(i), 0, 0, 0, 0]) for i in range(60)]
+    clock.now = 0.0  # joint1 ringing 1 deg at 2 Hz (way over 2.5 deg/s): waits it out
+    joint1 = [np.radians([swing(i) / 0.3, 0, 0, 0, 0]) for i in range(60)]
     assert not harvest.wait_until_arm_settled(
         FeedbackArm(joint1), target, velocity_tolerance_dps=tolerances, **kwargs)
 
@@ -319,3 +319,12 @@ def test_scan_settle_reports_what_it_waited_on_last(monkeypatch):
     assert line.startswith("[스캔 안정] 완료")
     assert "joint3 속도" in line and "기준 3.0" in line
     assert harvest.last_settle["elapsed"] == pytest.approx(clock.now)
+
+
+def test_two_views_use_the_one_nearer_the_middle_of_the_screen():
+    edge = detection(0.10, 0.10, -100)
+    edge.image_margin_px, edge.orange_ratio = 5.0, 0.99
+    middle = detection(0.10, 0.10, -60)
+    middle.image_margin_px, middle.orange_ratio = 80.0, 0.60
+    item = scan.PumpkinCluster(x=0.10, y=0.10, observations=[edge, middle])
+    assert item.best_orange() is middle

@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
-# PINKY: pre-match check (`ksam_check`, linked by setup_pinky.sh). Read-only:
-# starts nothing, moves nothing. Checks Pinky (camera, battery, build, Wi-Fi),
+# PINKY: pre-match check + ready (`ksam_check`, linked by setup_pinky.sh).
+# The check itself starts nothing and moves nothing. Checks Pinky (camera, battery, build, Wi-Fi),
 # the laptop over ONE SSH call (run_harvest_server.sh preflight: arm servos /
 # camera / calibration / model / screen / server / power / code sync) and
-# that Pinky sees the laptop /harvest server on ROS. Ends with a verdict:
-# exit 0 = OK to run ksam_nilarm_7th, 1 = a FAIL item (each says how to fix).
+# that Pinky sees the laptop /harvest server on ROS. Ends with a verdict;
+# no FAIL item -> then runs ksam_nilarm_ready (laptop server restart, Pinky
+# launch with the drive DISABLED; the arm never moves), then waits for Enter
+# and Pinky departs at once (ksam_nilarm_8th on that standby, ksam_go).
+# A FAIL item -> exit 1, nothing started (each says how to fix).
+#   ksam_check                check, ready, then Enter = depart
+#   ksam_check --check-only   check only (read-only, as before)
 repo="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-99}"
 code_paths=(scripts src/nilarm_bringup src/pinky_camera_drive src/pinky_media src/interfaces_pkg)
 results=""
 add() { results+="$1"$'\t'"$2"$'\t'"$3"$'\n'; }
 
-echo "[KSAM 점검] 확인 중... (아무것도 실행하거나 움직이지 않습니다)"
+check_only=0
+[[ "$1" == "--check-only" ]] && check_only=1
+echo "[KSAM 점검] 확인 중... (점검 중에는 아무것도 실행하거나 움직이지 않습니다)"
 
 # --- Pinky (camera before nilarm_env.sh: it unsets the custom libcamera path)
 if timeout 10 rpicam-hello --list-cameras 2>&1 | grep -qE '^[0-9]+ : '; then
@@ -92,9 +99,20 @@ else
     esac
 fi
 
-# --- ROS across the two machines: only testable once the server runs
-if grep -qP '^OK\t수확 서버' <<<"${results}"; then
-    servers="$(timeout 15 ros2 action info /harvest 2>/dev/null | awk '/^Action servers:/ {print $NF; exit}')"
+# --- ROS across the two machines: only testable once the server runs.
+# Without --check-only the ready below restarts the server and the ros2
+# daemon and checks exactly this itself: skipped here (no double check).
+if (( ! check_only )); then
+    :
+elif grep -qP '^OK\t수확 서버' <<<"${results}"; then
+    # A daemon from before a server restart / Wi-Fi change lists a stale graph.
+    # A fresh daemon needs a moment of discovery: ask up to 5 times.
+    timeout 10 ros2 daemon stop >/dev/null 2>&1
+    for _ in 1 2 3 4 5; do
+        servers="$(timeout 15 ros2 action info /harvest 2>/dev/null | awk '/^Action servers:/ {print $NF; exit}')"
+        [[ "${servers}" == 1 ]] && break
+        sleep 1
+    done
     if [[ "${servers}" == 1 ]]; then
         add OK "ROS 통신" "Pinky에서 노트북 /harvest 서버가 보임"
     else
@@ -119,10 +137,23 @@ done <<<"${results}"
 echo
 if (( fails > 0 )); then
     echo "==> 실행하면 안 됩니다: [실패] ${fails}개를 먼저 고치세요 (주의 ${warns}개)."
+    echo "==> 준비(ksam_nilarm_ready)는 하지 않았습니다."
     exit 1
 elif (( warns > 0 )); then
-    echo "==> 실행해도 됩니다 (ksam_nilarm_7th). 단, [주의] ${warns}개를 확인하세요."
+    echo "==> 점검 통과. 단, [주의] ${warns}개를 확인하세요."
 else
-    echo "==> 모두 정상. 실행해도 됩니다 (ksam_nilarm_7th)."
+    echo "==> 모두 정상."
 fi
-exit 0
+if (( check_only )); then
+    echo "==> --check-only: 준비는 하지 않았습니다. 준비: ksam_nilarm_ready"
+    exit 0
+fi
+echo
+echo "==> 이어서 준비(ksam_nilarm_ready): 노트북 수확 서버 재시작, Pinky launch를"
+echo "    주행 DISABLED로 띄워 점검 (로봇팔은 움직이지 않음)"
+"${repo}/scripts/ksam_nilarm_ready" || exit $?
+echo
+echo "==> 준비 완료. 출발 신호 연결 중 (수 초)... '[KSAM] 출발 준비 완료' 가 뜬 뒤"
+echo "    Enter를 누르면 Pinky가 바로 출발합니다 (그 뒤 로봇팔 시작). 그 전 Enter는 무시."
+# Reuses the standby launch: no SSH, no second check; Enter arms at once.
+NILARM_GO_ON_ENTER=1 exec "${repo}/scripts/ksam_nilarm_8th"

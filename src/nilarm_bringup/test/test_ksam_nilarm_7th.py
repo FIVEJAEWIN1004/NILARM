@@ -18,6 +18,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 KSAM = ROOT / 'scripts' / 'ksam_nilarm_7th'
+KSAM_8TH = ROOT / 'scripts' / 'ksam_nilarm_8th'
 RUNNER = ROOT / 'scripts' / 'run_harvest_server.sh'
 SETUP = ROOT / 'scripts' / 'setup_pinky.sh'
 HARVEST = ROOT / 'src' / 'arm_control_pkg' / 'arm_control_pkg' / 'pumpkin_harvest'
@@ -53,10 +54,11 @@ exit "${STUB_START_RC:-0}"
 
 
 def run_ksam(tmp_path, remote_env='NILARM_LAPTOP_USER=lapuser\nNILARM_LAPTOP_HOST=10.9.8.7\n',
-             args=('--x',), **overrides):
+             args=('--x',), script=KSAM.name, **overrides):
     repo = tmp_path / 'repo'
     (repo / 'scripts').mkdir(parents=True)
     shutil.copy(KSAM, repo / 'scripts' / KSAM.name)
+    shutil.copy(KSAM_8TH, repo / 'scripts' / KSAM_8TH.name)
     write_exe(repo / 'src' / 'nilarm_bringup' / 'scripts' / 'nilarm', NILARM_STUB)
     write_exe(repo / 'src' / 'nilarm_bringup' / 'scripts' / 'nilarm-start', START_STUB)
     if remote_env is not None:
@@ -71,7 +73,7 @@ def run_ksam(tmp_path, remote_env='NILARM_LAPTOP_USER=lapuser\nNILARM_LAPTOP_HOS
     env.update(PATH=f'{tmp_path / "bin"}:{os.environ["PATH"]}', STUB_LOG=str(log),
                NILARM_SSH_KEY='/nonexistent', ROS_DOMAIN_ID='7')
     env.update(overrides)
-    result = subprocess.run(['bash', str(repo / 'scripts' / KSAM.name), *args],
+    result = subprocess.run(['bash', str(repo / 'scripts' / script), *args],
                             env=env, capture_output=True, text=True, timeout=30)
     result.calls = log.read_text().splitlines()
     result.nilarm = [c for c in result.calls if c.startswith('nilarm ')]
@@ -118,10 +120,10 @@ def test_success_is_one_laptop_match_call_then_execs_nilarm(tmp_path):
     kinds = [c.split()[-1] if c.startswith('ssh') else 'nilarm'
              for c in result.calls if not c.startswith('nilarm-env')]
     assert kinds == ['match', 'nilarm']
-    # The laptop pre-scan already runs: nilarm-start must not restart it.
-    assert 'nilarm-env PRESCAN=0 REMOTE=0' in result.calls
+    # No laptop pre-scan yet: nilarm-start asks for it once Pinky drives.
+    assert 'nilarm-env PRESCAN=unset REMOTE=0' in result.calls
     assert result.nilarm == ['nilarm ROS_DOMAIN_ID=99 args=--x']
-    for line in ('노트북 로봇팔 서버 + prescan 준비', '/harvest 서버 준비 완료',
+    for line in ('노트북 로봇팔 서버 준비', '/harvest 서버 준비 완료',
                  'Pinky competition launch 시작'):
         assert f'[KSAM 7TH] {line}' in result.stdout
 
@@ -131,7 +133,8 @@ def test_reuses_nilarm_remote_env_and_domain_99(tmp_path):
     ssh = [c for c in result.calls if c.startswith('ssh')]
     assert all('lapuser@10.9.8.7' in c for c in ssh)
     assert all('BatchMode=yes' in c and 'StrictHostKeyChecking=yes' in c for c in ssh)
-    assert 'ROS_DOMAIN_ID=99 bash "$HOME/NILARM/scripts/run_harvest_server.sh" match' in ssh[0]
+    assert ('ROS_DOMAIN_ID=99 NILARM_HARVEST_VERSION=5 bash '
+            '"$HOME/NILARM/scripts/run_harvest_server.sh" match') in ssh[0]
     assert all('HostKeyAlias=nilarm-laptop' in c for c in ssh)  # any laptop IP
     assert not re.search(r'\d+\.\d+\.\d+\.\d+|@\w', KSAM.read_text())  # nothing hardcoded
 
@@ -223,6 +226,20 @@ def test_match_with_standby_skips_ssh_and_launch_and_arms_it(tmp_path):
     assert standby_pid(result) is None
 
 
+def test_go_on_enter_arms_the_standby_with_ksam_go(tmp_path):
+    pid = fake_standby(tmp_path, seconds=1)
+    (tmp_path / 'repo' / '.nilarm_logs' / 'standby.pid.version').write_text('8\n')
+    scripts = tmp_path / 'repo' / 'src' / 'nilarm_bringup' / 'scripts'
+    write_exe(scripts / 'nilarm_env.sh', 'export ROS_STUB_ENV=1\n')
+    write_exe(scripts / 'ksam_go', '#!/usr/bin/env python3\n'
+              'import os\n'
+              'open(os.environ["STUB_LOG"], "a").write("ksam_go\\n")\n')
+    result = run_ksam(tmp_path, args=(), script=KSAM_8TH.name, NILARM_GO_ON_ENTER='1')
+    assert result.returncode == 0, result.stderr
+    # no SSH, no nilarm-start: only the Enter helper arms the standby
+    assert result.calls == ['ksam_go'] and standby_pid(result) is None
+
+
 def test_match_with_standby_arm_failure_keeps_it_disabled_and_fails(tmp_path):
     pid = fake_standby(tmp_path)
     try:
@@ -245,14 +262,41 @@ def test_match_with_launch_args_replaces_standby(tmp_path):
         kill_group(pid)
 
 
+# --- ksam_nilarm_8th: the same flow, laptop harvest_version 8 ----------------
+
+def test_8th_sends_harvest_version_8_then_execs_nilarm(tmp_path):
+    result = run_ksam(tmp_path, script=KSAM_8TH.name)
+    assert result.returncode == 0, result.stderr
+    ssh = [c for c in result.calls if c.startswith('ssh')]
+    assert len(ssh) == 1 and 'NILARM_HARVEST_VERSION=8 bash' in ssh[0]
+    assert ssh[0].endswith('run_harvest_server.sh" match')
+    assert result.nilarm == ['nilarm ROS_DOMAIN_ID=99 args=--x']
+    assert '[KSAM 8TH]' in result.stdout
+    assert ('ln -sfn "${repo}/scripts/ksam_nilarm_8th" "$HOME/.local/bin/ksam_nilarm_8th"'
+            in SETUP.read_text())
+
+
+def test_8th_never_reuses_a_7th_standby(tmp_path):
+    pid = fake_standby(tmp_path)  # ready for the 7th (no version file = 5)
+    try:
+        result = run_ksam(tmp_path, args=(), script=KSAM_8TH.name)
+        assert result.returncode == 0, result.stderr
+        assert '대기 중인 Pinky launch 종료' in result.stdout
+        assert any('NILARM_HARVEST_VERSION=8' in c for c in result.calls if c.startswith('ssh'))
+        assert result.nilarm == ['nilarm ROS_DOMAIN_ID=99 args=']
+    finally:
+        kill_group(pid)
+
+
 def test_ksam_nilarm_ready_is_the_warmup_command():
     ready = ROOT / 'scripts' / 'ksam_nilarm_ready'
     assert os.access(ready, os.X_OK) and '--warmup' in ready.read_text()
+    assert 'ksam_nilarm_8th" --warmup' in ready.read_text()  # 8th KSAM now
     assert ('ln -sfn "${repo}/scripts/ksam_nilarm_ready" "$HOME/.local/bin/ksam_nilarm_ready"'
             in SETUP.read_text())
 
 
-@pytest.mark.parametrize('script', [KSAM, RUNNER, SETUP])
+@pytest.mark.parametrize('script', [KSAM, KSAM_8TH, RUNNER, SETUP])
 def test_shell_syntax(script):
     assert subprocess.run(['bash', '-n', str(script)]).returncode == 0
 
@@ -419,7 +463,9 @@ def test_server_entry_runs_v5_v4_v2_chain():
     v5 = (HARVEST / 'pumpkin_full_auto_orange_harvest_to_bin_v5.py').read_text()
     runner = RUNNER.read_text()
     assert 'python3 -m arm_control_pkg.pumpkin_harvest.harvest_action_server' in runner
-    assert 'from .pumpkin_full_auto_orange_harvest_to_bin_v5 import run_harvest' in server
+    assert "5: 'pumpkin_full_auto_orange_harvest_to_bin_v5'," in server
+    assert "8: 'harvest_8th'," in server
+    assert "self.declare_parameter('harvest_version', 5)" in server
     assert 'v4.configure_selective_speed()' in v5
     assert 'return v2.harvest_one_direct(' in v5 and 'scan.harvest_one = harvest_one' in v5
     assert 'v2.deposit_and_prepare_next = v4.deposit_open_then_rise' in v5
@@ -433,14 +479,6 @@ def test_current_speed_direct_and_release_settings():
     assert 'DIRECT_NEXT_TARGET_FROM_BIN_HOVER = True' in v4
     assert 'DIRECT_HOVER_BYPASS_APPROACH_DELTA_GUARD = True' in v4
     assert 'PARK_MIN_DURATION_SEC = 1.5' in v4  # ㉒
-
-
-def test_prescan_request_failure_still_launches_and_lets_nilarm_start_retry(tmp_path):
-    result = run_ksam(tmp_path, STUB_MATCH_RC='3')
-    assert result.returncode == 0, result.stderr
-    assert result.nilarm == ['nilarm ROS_DOMAIN_ID=99 args=--x']
-    assert 'nilarm-env PRESCAN=unset REMOTE=0' in result.calls
-    assert 'prescan 요청 실패' in result.stdout
 
 
 # --- Laptop side: run_harvest_server.sh match (ksam_nilarm_7th's one call) ---
@@ -470,7 +508,7 @@ def test_match_unchanged_reuses_running_server_no_build_no_restart(laptop):
     server = laptop.dummy()
     result = laptop('match', servers=[server], pid_file=server)
     assert result.returncode == 0, result.stdout
-    assert kinds(result) == ['ros2 service call']
+    assert kinds(result) == ['ros2 action info']
     assert 'build: skipped' in result.stdout and f'reusing harvest server pid {server}' in result.stdout
     assert alive(server)
 
@@ -484,24 +522,38 @@ def test_match_source_changed_builds_and_restarts(laptop):
     src_file(laptop, age_sec=-10)  # edited after the build and the server start
     result = laptop('match', servers=[server], pid_file=server)
     assert result.returncode == 0, result.stdout
-    assert kinds(result) == ['colcon', 'setsid', 'ros2 service call']
+    assert kinds(result) == ['colcon', 'setsid']
     assert not alive(server) and 'OK: /harvest server READY' in result.stdout
     assert 'build: src/arm_control_pkg/a.py changed' in result.stdout
     assert not (laptop.repo / '.nilarm_logs' / 'build.stamp.new').exists()
 
 
+def test_match_restarts_a_server_of_the_other_harvest_version(laptop):
+    src_file(laptop, age_sec=100)
+    fresh_stamp(laptop)
+    server = laptop.dummy()  # started by the 7th: no version file = 5
+    result = laptop('match', servers=[server], pid_file=server,
+                    NILARM_HARVEST_VERSION='8')
+    assert result.returncode == 0, result.stdout
+    assert kinds(result) == ['setsid'] and not alive(server)
+    calls = '\n'.join(result.calls)
+    assert 'harvest_version:="$3"' in calls and calls.endswith(' 99 8')
+    assert (laptop.repo / '.nilarm_logs' / 'harvest_server.version').read_text() == '8\n'
+
+
 def test_match_first_run_builds_and_starts(laptop):
     result = laptop('match')
     assert result.returncode == 0, result.stdout
-    assert kinds(result) == ['colcon', 'setsid', 'ros2 service call']
+    assert kinds(result) == ['colcon', 'setsid']
 
 
-def test_match_reused_server_rejecting_prescan_is_restarted(laptop):
+def test_match_reused_server_off_the_graph_is_restarted(laptop):
     fresh_stamp(laptop)
     server = laptop.dummy()
-    result = laptop('match', servers=[server], pid_file=server, STUB_PRESCAN_FAILS='1')
+    result = laptop('match', servers=[server], pid_file=server, STUB_HARVEST='0',
+                    NILARM_REUSE_READY_SEC='0')
     assert result.returncode == 0, result.stdout
-    assert kinds(result) == ['ros2 service call', 'setsid', 'ros2 service call']
+    assert kinds(result) == ['ros2 action info', 'setsid']
     assert 'restarting it' in result.stdout and not alive(server)
 
 
@@ -509,7 +561,7 @@ def test_match_server_without_matching_pid_file_is_restarted(laptop):
     fresh_stamp(laptop)
     server = laptop.dummy()
     result = laptop('match', servers=[server], pid_file=123456789)
-    assert result.returncode == 0 and kinds(result) == ['setsid', 'ros2 service call']
+    assert result.returncode == 0 and kinds(result) == ['setsid']
 
 
 def test_match_build_failure_never_touches_server(laptop):
@@ -526,9 +578,10 @@ def test_match_new_server_never_ready_fails(laptop):
     assert not any(c.startswith('ros2') for c in result.calls)
 
 
-def test_match_prescan_failure_after_restart_is_exit_3(laptop):
-    result = laptop('match', STUB_PRESCAN_FAILS='9')
-    assert result.returncode == 3, result.stdout
+def test_match_never_prescans_so_the_arm_waits_for_pinky(laptop):
+    result = laptop('match')
+    assert result.returncode == 0, result.stdout
+    assert not any(c.startswith('ros2 service call') for c in result.calls)
 
 
 def test_match_env_script_changed_restarts_reused_server(laptop):
@@ -542,7 +595,7 @@ def test_match_env_script_changed_restarts_reused_server(laptop):
     result = laptop('match', servers=[server], pid_file=server)
     assert result.returncode == 0, result.stdout
     assert 'build: scripts/activate_pumpkin_harvest.sh changed' in result.stdout
-    assert kinds(result) == ['colcon', 'setsid', 'ros2 service call']
+    assert kinds(result) == ['colcon', 'setsid']
 
 
 def test_warmup_restarts_running_server_without_prescan(laptop):

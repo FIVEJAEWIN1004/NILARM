@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""PINKY: ksam_check's last step (via ksam_nilarm_8th's standby launch).
+
+Finds /camera_drive/enable first, then arms the drive the moment Enter is
+pressed: no ros2 CLI start-up or discovery left for that moment. The drive
+node itself still refuses to arm without a camera frame, the yellow line,
+odom and the /harvest server (retried for a few seconds).
+exit 0 = armed (Pinky departs), 1 = not armed (Pinky stays stopped).
+"""
+
+import sys
+import termios
+import time
+
+import rclpy
+from std_srvs.srv import SetBool
+
+DISCOVERY_TIMEOUT_SEC = 30.0
+ARM_RETRY_SEC = 15.0
+
+
+def main() -> int:
+    rclpy.init()
+    node = rclpy.create_node('ksam_go')
+    client = node.create_client(SetBool, '/camera_drive/enable')
+    message = '응답 없음'
+    try:
+        if not client.wait_for_service(timeout_sec=DISCOVERY_TIMEOUT_SEC):
+            print('NOT STARTED: /camera_drive/enable 이 보이지 않습니다.', file=sys.stderr)
+            return 1
+        try:  # an Enter typed before this prompt must not start Pinky later
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
+        except (termios.error, ValueError, OSError):
+            pass  # not a terminal
+        try:
+            input('[KSAM] 출발 준비 완료. Enter를 누르면 Pinky가 바로 출발합니다 '
+                  '(Ctrl+C = 모두 정지): ')
+        except EOFError:
+            print('NOT STARTED: 입력이 없습니다 (Pinky 터미널에서 실행하세요).', file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print('\nNOT STARTED: 취소했습니다.', file=sys.stderr)
+            return 1
+        deadline = time.monotonic() + ARM_RETRY_SEC
+        shown = None
+        print(f'출발 요청 중 (최대 {ARM_RETRY_SEC:.0f}초)...', flush=True)
+        while time.monotonic() < deadline:
+            future = client.call_async(SetBool.Request(data=True))
+            rclpy.spin_until_future_complete(node, future, timeout_sec=3.0)
+            result = future.result()
+            if result is not None:
+                if result.success:
+                    print(f'STARTED: {result.message}')
+                    return 0
+                message = result.message
+            if message != shown:  # why it is still refused, as it happens
+                print(f'  대기: {message}', flush=True)
+                shown = message
+            time.sleep(0.1)
+        print(f'NOT STARTED: {message}', file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print(f'\nNOT STARTED: 취소했습니다 (마지막 거절 이유: {message})',
+              file=sys.stderr)
+        return 1
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()  # Ctrl+C already shut the context down
+
+
+if __name__ == '__main__':
+    sys.exit(main())
